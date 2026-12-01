@@ -5,6 +5,7 @@ const path = require("node:path");
 const QRCode = require("qrcode");
 const { BotEngine } = require("./bot-engine");
 const { parseRegistrationCommand } = require("./command-registry");
+const { resolveWebVersion } = require("./whatsapp-version");
 const {
   normalizeWhatsAppChatId,
   normalizeWhatsAppDigits,
@@ -15,9 +16,9 @@ const {
 
 const BAILEYS_VERSION = "7.0.0-rc13";
 const FALLBACK_WA_WEB_VERSIONS = [
-  [2, 3000, 1044006379],
-  [2, 3000, 1043984129],
-  [2, 3000, 1043735639]
+  // Retrieved directly from WhatsApp Web on 2026-11-30. Older revisions were
+  // rejected with 405; do not rotate back through those known obsolete values.
+  [2, 3000, 1056616254]
 ];
 const SIGNAL_LOG_FILTER_MARKER = Symbol.for(
   "jadrixservs.signal-session-log-filter"
@@ -167,18 +168,26 @@ function formatWhatsAppWebVersion(version) {
 function buildConnectionCandidates({
   Browsers,
   liveVersion,
+  liveSource = "WhatsApp Web",
+  savedVersion,
   overrideVersion
 }) {
-  const versionInputs = [
-    { version: parseWhatsAppWebVersion(overrideVersion), source: "Render" },
+  const compare = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  const automaticVersions = [
     {
       version: parseWhatsAppWebVersion(liveVersion),
-      source: "WhatsApp Web"
+      source: liveSource
     },
+    { version: parseWhatsAppWebVersion(savedVersion), source: "última conexión válida" },
     ...FALLBACK_WA_WEB_VERSIONS.map((version) => ({
       version,
       source: "respaldo compatible"
     }))
+  ].filter(({ version }) => version && compare(version, FALLBACK_WA_WEB_VERSIONS[0]) >= 0)
+    .sort((a, b) => compare(b.version, a.version));
+  const versionInputs = [
+    { version: parseWhatsAppWebVersion(overrideVersion), source: "Render" },
+    ...automaticVersions
   ];
   const seenVersions = new Set();
   const versions = versionInputs.filter(({ version }) => {
@@ -389,6 +398,7 @@ class WhatsAppService {
     ai,
     authenticator = null,
     baileysLoader = loadBaileys,
+    versionResolver = resolveWebVersion,
     qrEncoder = QRCode.toDataURL,
     sleepFn = sleep,
     readyTimeoutMs,
@@ -409,6 +419,9 @@ class WhatsAppService {
     this.adminOnly = Boolean(adminOnly);
     this.dicloakAdminService = null;
     this.baileysLoader = baileysLoader;
+    this.versionResolver = versionResolver;
+    this.versionCacheFile = `${this.sessionDir}.web-version.json`;
+    this.lastVersionDiscoveryError = null;
     this.qrEncoder = qrEncoder;
     this.sleepFn = sleepFn;
     this.readyTimeoutMs =
@@ -611,33 +624,22 @@ class WhatsAppService {
       return this.connectionCandidates;
     }
 
-    let liveVersion = null;
-    if (typeof this.baileys?.fetchLatestWaWebVersion === "function") {
-      try {
-        const options =
-          typeof globalThis.AbortSignal?.timeout === "function"
-            ? { signal: globalThis.AbortSignal.timeout(5000) }
-            : {};
-        const result = await withTimeout(
-          this.baileys.fetchLatestWaWebVersion(options),
-          5500,
-          "WhatsApp Web no respondió al consultar su versión"
-        );
-        if (result?.isLatest) {
-          liveVersion = parseWhatsAppWebVersion(result.version);
-        }
-      } catch (error) {
-        this.store.addLog(
-          "whatsapp",
-          `No se pudo consultar la versión Web en vivo; se usará el respaldo compatible: ${error.message}`
-        );
-        this.store.save();
-      }
+    const result = await this.versionResolver(this.baileys);
+    if (result.error && result.error !== this.lastVersionDiscoveryError) {
+      this.store.addLog("whatsapp", `No se pudo consultar la versión Web en vivo; se usará el respaldo compatible: ${result.error}`);
+      this.store.save();
     }
+    this.lastVersionDiscoveryError = result.error || null;
+    let savedVersion;
+    try {
+      savedVersion = JSON.parse(fs.readFileSync(this.versionCacheFile, "utf8")).version;
+    } catch (_) { /* A missing/invalid version cache never invalidates the session. */ }
 
     this.connectionCandidates = buildConnectionCandidates({
       Browsers: this.baileys?.Browsers,
-      liveVersion,
+      liveVersion: result.version,
+      liveSource: result.source,
+      savedVersion,
       overrideVersion: process.env.WHATSAPP_WEB_VERSION
     });
     this.connectionCandidateIndex = Math.min(
@@ -1037,6 +1039,13 @@ class WhatsAppService {
     }
 
     if (update.connection === "open") {
+      if (this.activeConnectionCandidate?.version) {
+        try {
+          const temporary = `${this.versionCacheFile}.tmp`;
+          fs.writeFileSync(temporary, JSON.stringify({ version: this.activeConnectionCandidate.version }), { mode: 0o600 });
+          fs.renameSync(temporary, this.versionCacheFile);
+        } catch (_) { /* Version caching must not interrupt a working socket. */ }
+      }
       this.#clearReadyWatchdog();
       this.#clearQrWatchdog();
       this.#clearReconnectTimer();
@@ -1169,6 +1178,9 @@ class WhatsAppService {
 
     const restartRequired = statusCode === DisconnectReason.restartRequired;
     const rejectedClientProfile = statusCode === 405;
+    if (rejectedClientProfile) {
+      this.versionResolver.invalidate?.(this.baileys, this.activeConnectionCandidate?.version);
+    }
     const rejectedCandidate = rejectedClientProfile
       ? this.activeConnectionCandidate
       : null;
@@ -1192,7 +1204,7 @@ class WhatsAppService {
             loadingPercent: 35,
             loadingMessage: `405 detectado; probando ${nextCandidateLabel}`,
             error:
-              `WhatsApp rechazó el protocolo WA ${rejectedProtocol} (405) antes del QR. El bot está cambiándolo automáticamente sin tocar tus clientes.`
+              `WhatsApp rechazó el protocolo WA ${rejectedProtocol} (405). El bot está actualizando la conexión sin borrar la sesión ni tus clientes.`
           }
         : {
             loadingPercent: null,

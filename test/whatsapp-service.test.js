@@ -24,6 +24,8 @@ const {
   parseWhatsAppWebVersion
 } = require("../src/whatsapp-service");
 const { createInitialData } = require("../src/defaults");
+const { createVersionResolver } = require("../src/whatsapp-version");
+const testVersionResolver = createVersionResolver({ fetchRegistryVersion: async () => null });
 
 const testRuntimeDir = path.resolve("test-runtime");
 
@@ -234,6 +236,7 @@ function makeService(fake, options = {}) {
     authenticator: options.authenticator || null,
     adminOnly: options.adminOnly || false,
     baileysLoader: async () => fake.module,
+    versionResolver: options.versionResolver || testVersionResolver,
     qrEncoder: async (value) => `data:image/png;base64,${value}`,
     sleepFn: async () => undefined,
     readyTimeoutMs: options.readyTimeoutMs,
@@ -393,26 +396,26 @@ test("valida la versión de WhatsApp Web y crea perfiles alternativos", () => {
 
   const candidates = buildConnectionCandidates({
     Browsers: fake.module.Browsers,
-    liveVersion: [2, 3000, 1044006379]
+    liveVersion: [2, 3000, 1057000000]
   });
-  assert.deepEqual(candidates[0].version, [2, 3000, 1044006379]);
+  assert.deepEqual(candidates[0].version, [2, 3000, 1057000000]);
   assert.equal(candidates[0].browserLabel, "Mac OS/Chrome");
-  assert.deepEqual(candidates[1].version, [2, 3000, 1044006379]);
+  assert.deepEqual(candidates[1].version, [2, 3000, 1057000000]);
   assert.equal(candidates[1].browserLabel, "Windows/Chrome");
 });
 
 test("usa la versión Web obtenida en vivo antes de solicitar el QR", async () => {
   const fake = makeFakeBaileys({
-    latestWaVersion: [2, 3000, 1044006379]
+    latestWaVersion: [2, 3000, 1057000000]
   });
   const service = makeService(fake);
   await service.initialize();
 
   assert.deepEqual(
     fake.sockets[0].config.version,
-    [2, 3000, 1044006379]
+    [2, 3000, 1057000000]
   );
-  assert.match(service.getStatus().webVersion, /2\.3000\.1044006379/);
+  assert.match(service.getStatus().webVersion, /2\.3000\.1057000000/);
   await service.shutdown();
 });
 
@@ -425,7 +428,7 @@ test("usa una revisión reciente de respaldo si la consulta en vivo falla", asyn
 
   assert.deepEqual(
     fake.sockets[0].config.version,
-    [2, 3000, 1044006379]
+    [2, 3000, 1056616254]
   );
   assert.ok(
     service.store.logs.some((item) =>
@@ -433,6 +436,33 @@ test("usa una revisión reciente de respaldo si la consulta en vivo falla", asyn
     )
   );
   await service.shutdown();
+});
+
+test("descarta las revisiones obsoletas aunque el registro oficial esté atrasado", () => {
+  const candidates = buildConnectionCandidates({
+    liveVersion: [2, 3000, 1043857760],
+    savedVersion: [2, 3000, 1044006379]
+  });
+  assert.equal(candidates.length, 2);
+  assert.ok(candidates.every(candidate => candidate.version[2] === 1056616254));
+});
+
+test("guarda la versión conectada y la reutiliza tras un reinicio con HTTP 429", async () => {
+  const sessionDir = path.join(testRuntimeDir, "version-recovery");
+  const fake = makeFakeBaileys({ registered: true, latestWaVersion: [2, 3000, 1058000000] });
+  const service = makeService(fake, { sessionDir });
+  await service.initialize();
+  fake.sockets[0].ev.emit("connection.update", { connection: "open" });
+  await flush();
+  await service.shutdown();
+  const later = makeFakeBaileys({ registered: true });
+  later.module.fetchLatestWaWebVersion = async () => ({ isLatest: false, error: { message: "HTTP 429" } });
+  const restored = makeService(later, { sessionDir, adminOnly: true });
+  await restored.initialize();
+  assert.deepEqual(later.sockets[0].config.version, [2, 3000, 1058000000]);
+  assert.equal(later.sockets[0].calls.loggedOut, 0);
+  assert.ok(restored.store.logs.some(log => log.message.includes("HTTP 429")));
+  await restored.shutdown();
 });
 
 test("identifica únicamente el volcado sensible Closing session", () => {
@@ -739,7 +769,7 @@ test("el error 405 aplica el perfil compatible y conserva la sesión", async () 
   assert.equal(service.getStatus().state, "reconnecting");
   assert.equal(service.getStatus().waState, "405");
   assert.match(service.getStatus().loadingMessage, /Windows\/Chrome/i);
-  assert.match(service.getStatus().error, /sin tocar tus clientes/i);
+  assert.match(service.getStatus().error, /sin borrar la sesión ni tus clientes/i);
   assert.equal(fake.state.creds.registered, true);
 
   await new Promise((resolve) => setTimeout(resolve, 1100));
@@ -748,7 +778,7 @@ test("el error 405 aplica el perfil compatible y conserva la sesión", async () 
   assert.equal(fake.sockets.length, 2);
   assert.deepEqual(
     fake.sockets[1].config.version,
-    [2, 3000, 1044006379]
+    firstSocket.config.version
   );
   assert.deepEqual(
     fake.sockets[1].config.browser,
