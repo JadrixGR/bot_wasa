@@ -6,6 +6,7 @@ const crypto = require("node:crypto");
 const express = require("express");
 const { correlateSession } = require("./observer-correlation");
 const { accountDiagnostics } = require("./observer-diagnostics");
+const { prepareAccountHandoff, publicPlan } = require("./observer-handoff");
 
 const EXPECTED_SENDER = "51918511721";
 const RECIPIENT = "51921444991";
@@ -50,6 +51,7 @@ class SecurityObserver {
     this.data.snapshots ||= [];
     this.data.grants ||= [];
     this.data.revocations ||= [];
+    this.data.handoffs ||= [];
     this.data.policies ||= { blockedDevices: [...DEFAULT_BLOCKED_DEVICES] };
     this.data.technicalConditions ||= [];
     this.data.technicalNotifications ||= [];
@@ -191,9 +193,52 @@ class SecurityObserver {
     if (accounts.some(a => !a.alias || a.command && !/^\/[a-z0-9_-]{2,32}$/.test(a.command)) || new Set(accounts.map(a => a.id)).size !== accounts.length) fail("Cuentas o comandos inválidos.");
     this.change(d => {
       const observer = d.observers.find(o => o.id === id);
-      observer.accounts = accounts.map(a => ({ ...a, registeredAt: observer.accounts.find(old => old.id === a.id)?.registeredAt || new Date(this.now()).toISOString() }));
+      observer.accounts = accounts.map(a => ({ ...a,
+        // A delayed sync or old PC autostart must not undo a completed handoff.
+        enabled: a.enabled && !d.handoffs.some(record => record.sourceObserverId === id && record.sourceAccountId === a.id),
+        registeredAt: observer.accounts.find(old => old.id === a.id)?.registeredAt || new Date(this.now()).toISOString() }));
     });
     return { ok: true };
+  }
+  handoffAccount(observerId, accountId, input = {}) {
+    identifier(accountId);
+    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["dryRun", "expectedPlan"].includes(key)) ||
+        input.dryRun !== undefined && typeof input.dryRun !== "boolean") fail("Solicitud de relevo inválida.");
+    if (input.dryRun !== false) return { dryRun: true, ...publicPlan(prepareAccountHandoff(this, observerId, accountId)) };
+    if (!/^[a-f0-9]{64}$/.test(input.expectedPlan || "")) fail("Primero revisa la previsualización del relevo.");
+    const completed = this.data.handoffs.find(record => record.sourceObserverId === observerId &&
+      record.sourceAccountId === accountId && record.planHash === input.expectedPlan);
+    if (completed) return { ...completed.result, alreadyCompleted: true };
+    return this.change(data => {
+      const plan = prepareAccountHandoff(this, observerId, accountId, data);
+      if (plan.planHash !== input.expectedPlan) fail("Las lecturas o asociaciones cambiaron. Revisa una nueva previsualización.", 409);
+      if (!plan.sourceStopped) fail("Detén el observador de origen antes de confirmar el relevo.", 409);
+      const source = data.observers.find(observer => observer.id === observerId);
+      const target = data.observers.find(observer => observer.id === plan.targetObserverId);
+      const targetAccount = target.accounts.find(account => account.id === plan.targetAccountId);
+      if (data.events.length + plan.bindings.filter(binding => !binding.targetEventId).length > 20000)
+        fail("El historial necesita espacio antes de transferir las asociaciones.", 507);
+      const at = new Date(this.now()).toISOString(), handoffId = crypto.randomUUID();
+      for (const binding of plan.bindings) {
+        if (binding.targetEventId) continue;
+        const original = data.events.find(event => event.id === binding.sourceEventId && event.observerId === observerId);
+        data.events.push({ ...structuredClone(original), id: crypto.randomUUID(), observerId: target.id,
+          accountId: targetAccount.id, alias: targetAccount.alias, service: targetAccount.service, sessionKey: binding.targetSessionKey,
+          device: binding.targetDescriptor.device, os: binding.targetDescriptor.os, sourceTime: binding.targetDescriptor.sourceTime,
+          transferredFrom: { handoffId, observerId, accountId, eventId: original.id, sessionKey: original.sessionKey, at } });
+      }
+      source.accounts.find(account => account.id === accountId).enabled = false;
+      for (const job of data.revocations.filter(job => job.observerId === observerId && job.accountId === accountId && job.state === "pending"))
+        job.state = "cancelled";
+      // This operation only transfers evidence. It does not send messages,
+      // close sessions, remove grants/history, or change customer records.
+      const result = { dryRun: false, completed: true, handoffId, ...publicPlan(plan) };
+      data.handoffs.push({ sourceObserverId: observerId, sourceAccountId: accountId, planHash: plan.planHash, at,
+        targetObserverId: target.id, targetAccountId: targetAccount.id, bindings: plan.bindings, result });
+      data.audit.push({ action: "observer_account_handoff", observerId, targetObserverId: target.id,
+        accountId, targetAccountId: targetAccount.id, bindingCount: plan.bindings.length, handoffId, at });
+      return result;
+    });
   }
   grantContext(d = this.data) {
     const events = new Map();
@@ -597,6 +642,7 @@ class SecurityObserver {
       res.json(result);
     });
     router.put("/accounts", device, (req, res) => res.json(this.setAccounts(req.observer.id, req.body.accounts)));
+    router.post("/accounts/:accountId/handoff", device, (req, res) => res.json(this.handoffAccount(req.observer.id, req.params.accountId, req.body)));
     router.put("/snapshots", device, (req, res) => res.json(this.setSnapshots(req.observer.id, req.body.snapshots)));
     router.get("/read-requests", device, (req, res) => res.json({ requests: this.readRequests(req.observer.id) }));
     router.patch("/preferences", device, (req, res) => {
