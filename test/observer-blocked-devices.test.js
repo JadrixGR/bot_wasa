@@ -79,7 +79,7 @@ test("cierra duplicados uno por uno y confirma por reducción de conteo aunque l
   assert.equal(hub.data.revocations.find(j => j.id === next.id).state, "confirmed");
   assert.equal(hub.revocations(id).length, 0);
   assert.equal(hub.data.notices.length, 2);
-  assert.ok(hub.data.notices.every(n => /DISPOSITIVO BLOQUEADO/.test(n.message) && /Miembro no identificado/.test(n.message)));
+  assert.ok(hub.data.notices.every(n => /DISPOSITIVO BLOQUEADO/.test(n.message) && /WhatsApp: no identificado/.test(n.message)));
 });
 
 test("una sesión que pasa a ser la actual cancela el cierre y no se informa como cerrada", t => {
@@ -107,11 +107,12 @@ test("la confirmación del bloqueo informa el WhatsApp probable sin afirmar una 
   assert.equal(hub.claimRevocation(id, job.id).blockedDevice, "23100RN82L");
   state.advance(); state.snapshot([]);
   const message = hub.data.notices.at(-1).message;
-  assert.match(message, /Miembro probable: Cliente de prueba/);
+  assert.match(message, /WhatsApp: \+51911111111 \(probable\)/);
   assert.match(message, /51911111111/);
   assert.match(message, /Modelo: 23100RN82L/);
   assert.ok(message.split("\n").length <= 6);
-  assert.doesNotMatch(message, /identidad verificada|Cliente de prueba utilizó/);
+  assert.doesNotMatch(message, /identidad verificada|Cliente de prueba/);
+  assert.match(message, /Confirmado: .*\d{2}:\d{2}:\d{2} \(Lima\)/);
 });
 
 test("una emisión tardía ambigua no cancela el bloqueo pero elimina la atribución del aviso", t => {
@@ -128,7 +129,7 @@ test("una emisión tardía ambigua no cancela el bloqueo pero elimina la atribuc
     sentAt: new Date(source + 20000).toISOString(), expiresAt: new Date(source + 50000).toISOString() });
   assert.equal(hub.claimRevocation(id, job.id).allowed, true);
   state.advance(); state.snapshot([]);
-  assert.match(hub.data.notices.at(-1).message, /Miembro no identificado/);
+  assert.match(hub.data.notices.at(-1).message, /WhatsApp: no identificado/);
   assert.doesNotMatch(hub.data.notices.at(-1).message, /51911111111|51922222222|Primero|Segundo/);
 });
 

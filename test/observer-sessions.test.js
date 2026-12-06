@@ -27,7 +27,7 @@ test("limita sesiones, reserva solicitudes simultáneas y libera el cupo tras ce
   now += 1000;
   hub.events(id, [{ id: "event001", accountId: "account01", eventType: "sesion_nueva", source: "browser", state: "REQUIERE REVISIÓN", sessionKey: customer.key, occurredAt: new Date(now - 1000).toISOString(), detectedAt: new Date(now).toISOString() }]);
   snapshot([current, customer]);
-  assert.match(hub.reserveSession("owner", request).message, /Ya tienes un dispositivo/);
+  assert.deepEqual(hub.reserveSession("owner", request), { allowed: false, reason: "session_limit" });
   const second = hub.reserveSession("owner", { ...request, maxSessions: 2 });
   assert.equal(second.allowed, true);
   hub.releaseSession(second.grantId);

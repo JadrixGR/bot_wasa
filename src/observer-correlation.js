@@ -9,7 +9,8 @@ function correlateSession(event, account, emissions, coverageStart) {
   const candidates = emissions.filter(e => e.command === account.command &&
     Number.isFinite(Date.parse(e.expiresAt)) && Date.parse(e.sentAt) < end && Date.parse(e.expiresAt) > start)
     .map(e => ({ emissionId: e.id, memberId: e.memberId || null, memberName: e.memberName || "Desconocido",
-      whatsappPhone: e.whatsappPhone || null, sentAt: e.sentAt, expiresAt: e.expiresAt }));
+      whatsappPhone: e.whatsappPhone || null, whatsappUsername: e.whatsappUsername || null,
+      sentAt: e.sentAt, expiresAt: e.expiresAt }));
   const people = new Set(candidates.map(c => c.memberId || c.whatsappPhone).filter(Boolean));
   const knownAll = candidates.every(c => c.memberId || c.whatsappPhone);
   if (candidates.length) return {

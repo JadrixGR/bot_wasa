@@ -5,6 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const express = require("express");
 const { correlateSession } = require("./observer-correlation");
+const { normalizeWhatsAppUsername } = require("./store");
 const { accountDiagnostics } = require("./observer-diagnostics");
 const { prepareAccountHandoff, publicPlan, isTransferredGrant, applyHandoffEvidence } = require("./observer-handoff");
 
@@ -20,8 +21,17 @@ const CORRELATION_BRIEF = {
   "SIN DATOS SUFICIENTES": "evidencia insuficiente",
   "NO APLICA": "no aplica"
 };
-const memberBrief = member => member ? `Miembro probable: ${[member.memberName, member.whatsappPhone].filter(Boolean).join(" · ") || "sin nombre"}`
-  : "Miembro no identificado";
+const whatsappPhone = value => /^\d{8,15}$/.test(String(value || "").replace(/^\+/, "")) ? String(value).replace(/^\+/, "") : null;
+const memberBrief = (member, probable = true) => {
+  const phone = whatsappPhone(member?.whatsappPhone);
+  const username = normalizeWhatsAppUsername(member?.whatsappUsername, { allowBare: true });
+  const identity = [phone && `+${phone}`, username].filter(Boolean).join(" · ");
+  return identity ? `WhatsApp: ${identity}${probable ? " (probable)" : ""}` : "WhatsApp: no identificado";
+};
+const noticeTime = (value, seconds = true) => new Intl.DateTimeFormat("es-PE", {
+  timeZone: "America/Lima", day: "2-digit", month: "2-digit", year: "numeric",
+  hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}), hourCycle: "h23"
+}).format(new Date(value)) + " (Lima)";
 const STATES = new Set(["VERIFICADO", "ALERTA RECIBIDA", "PENDIENTE", "SIN CONFIRMAR", "REQUIERE REVISIÓN"]);
 const SOURCES = new Set(["browser", "manual", "import"]);
 const hash = value => crypto.createHash("sha256").update(value).digest("hex");
@@ -100,7 +110,8 @@ class SecurityObserver {
     if (!matches.length || matches.some(match => !match.memberId || Date.parse(match.sourceInterval?.end) > this.now()) ||
       new Set(matches.map(match => match.memberId)).size !== 1) return null;
     const candidate = matches[0].candidates.find(c => c.memberId === matches[0].memberId || c.whatsappPhone === matches[0].memberId);
-    return candidate ? { memberId: matches[0].memberId, memberName: candidate.memberName, whatsappPhone: candidate.whatsappPhone } : null;
+    return candidate ? { memberId: matches[0].memberId, memberName: candidate.memberName,
+      whatsappPhone: candidate.whatsappPhone, whatsappUsername: candidate.whatsappUsername } : null;
   }
   technicalCondition(d, event) {
     const snapshot = d.snapshots.find(s => s.observerId === event.observerId && s.accountId === event.accountId);
@@ -137,7 +148,7 @@ class SecurityObserver {
       this.notice(d, condition.observerId, [closed ? "⚠️ SESIÓN DEL OBSERVADOR CERRADA" : "⚠️ OBSERVADOR: LECTURA INTERRUMPIDA",
         `Cuenta: ${account.alias}`,
         closed ? "El observador debe recuperar su sesión." : "Sin lectura por al menos 3 minutos.",
-        "Aviso técnico: no indica un acceso nuevo.", "Detalle en el historial."].join("\n"), condition.eventId);
+        "Aviso técnico: no indica un acceso nuevo.", `Detectado: ${noticeTime(condition.firstSeenAt)}`].join("\n"), condition.eventId);
       const notice = d.notices.at(-1);
       notice.technicalType = condition.type; notice.accountId = condition.accountId;
       condition.notifiedAt = this.now();
@@ -365,7 +376,7 @@ class SecurityObserver {
             const member = account && this.sessionMember(id, account, { key: job.sessionKey, ambiguous: job.ambiguous }, d);
             this.notice(d, id, ["🚫 SESIÓN CERRADA · DISPOSITIVO BLOQUEADO", `Cuenta: ${account?.alias || "Desconocida"}`,
               `Modelo: ${job.blockedDevice}`,
-              memberBrief(member), "Cierre confirmado por una nueva lectura.", "Detalle en el historial."].join("\n"));
+              memberBrief(member), "Cierre confirmado por una nueva lectura.", `Confirmado: ${noticeTime(this.now())}`].join("\n"));
           }
           continue;
         }
@@ -374,13 +385,13 @@ class SecurityObserver {
           const account = observer.accounts.find(a => a.id === s.accountId);
           const member = account && this.sessionMember(id, account, { key: job.sessionKey, ambiguous: false }, d);
           this.notice(d,id,["🛡️ SESIÓN CERRADA POR VENCIMIENTO", `Cuenta: ${account?.alias || "Desconocida"}`,
-            memberBrief(member), `Último día pagado: ${job.expiryDate}`, "Cierre confirmado. Detalle en el historial."].join("\n"));
+            memberBrief(member), `Último día pagado: ${job.expiryDate}`, `Cierre confirmado: ${noticeTime(this.now())}`].join("\n"));
         }
       }
     } });
     return { ok: true };
   }
-  reserveSession(ownerId, { command, memberId, maxSessions = 1 }) {
+  reserveSession(ownerId, { command, memberId, maxSessions = 1, whatsappPhone: phone, whatsappUsername, requestId }) {
     if (ownerId !== "owner") return { allowed: true };
     const initialContext = this.grantContext();
     if (this.data.grants.some(g => g.emissionId && this.grantState(g, initialContext.snapshots.get(`${g.observerId}:${g.accountId}`), initialContext).kind === "unused"))
@@ -400,8 +411,12 @@ class SecurityObserver {
       (!g.observerId || g.observerId === account.observerId && g.accountId === account.id) &&
       (g.emissionId || g.until > this.now()) && (!g.emissionId || !["associated", "transferred"].includes(this.grantState(g, snapshot, context).kind)));
     const limit = Number.isInteger(maxSessions) && maxSessions >= 1 && maxSessions <= 20 ? maxSessions : 1;
-    if (active.length >= limit) return { allowed: false, message: limit === 1 ? "Ya tienes un dispositivo conectado a la cuenta. Cierra esa sesión antes de solicitar otro código, o pide al administrador ampliar tu límite." : `Ya tienes ${active.length} sesiones conectadas y tu límite es ${limit}. Cierra una sesión antes de solicitar otro código.` };
+    if (active.length >= limit) {
+      this.additionalAccessNotice(account, { memberId, whatsappPhone: phone, whatsappUsername, requestId }, active.length, pending.length, limit);
+      return { allowed: false, reason: "session_limit" };
+    }
     if (active.length + pending.length >= limit) {
+      this.additionalAccessNotice(account, { memberId, whatsappPhone: phone, whatsappUsername, requestId }, active.length, pending.length, limit);
       const review = pending.some(g => g.emissionId && ["review", "unconfirmed"].includes(this.grantState(g, snapshot, context).kind));
       if (review) return { allowed: false, reason: "session_review_required" };
       return { allowed: false, reason: "awaiting_session_read" };
@@ -413,6 +428,21 @@ class SecurityObserver {
         baselineKeys: snapshot.sessions.map(s => s.key), until: this.now() + 180000 });
     });
     return { allowed: true, grantId };
+  }
+  additionalAccessNotice(account, member, active, pending, limit) {
+    // Deduplicate delivery of the same WhatsApp request, including after a restart.
+    // A new request gets its own notice; a pending code is not a confirmed login.
+    const requestKey = member.requestId ? hash(JSON.stringify([account.observerId, account.id, member.memberId, member.requestId])) : null;
+    if (requestKey && this.data.notices.some(n => n.requestKey === requestKey)) return;
+    this.change(d => {
+      const notice = this.notice(d, account.observerId, ["⚠️ SOLICITUD DE ACCESO ADICIONAL",
+        `Cuenta: ${account.alias}`, memberBrief(member, false), `Solicitud: ${noticeTime(this.now())}`,
+        active >= limit ? `Sesiones asociadas: ${active}/${limit}. Código retenido.`
+          : `Sesiones asociadas: ${active}/${limit}; códigos pendientes: ${pending}.`,
+        active >= limit ? "No se envió respuesta al miembro." : "Acceso previo sin confirmar. Sin respuesta al miembro."
+      ].join("\n"));
+      if (notice) notice.requestKey = requestKey;
+    });
   }
   releaseSession(grantId) { if (grantId) this.change(d => { d.grants = d.grants.filter(g => g.id !== grantId); }); }
   revocations(id) {
@@ -438,7 +468,8 @@ class SecurityObserver {
           reason: "blocked_device", blockedDevice: model, sessionKey: session.key, countBefore: sessions.length,
           ambiguous, ambiguousKeys: sessions.filter(s => s.ambiguous).map(s => s.key),
           memberId: member?.memberId || null, memberName: member?.memberName || null,
-          whatsappPhone: member?.whatsappPhone || null, state: "pending", createdAt: this.now(), attempts: 0 });
+          whatsappPhone: member?.whatsappPhone || null, whatsappUsername: member?.whatsappUsername || null,
+          state: "pending", createdAt: this.now(), attempts: 0 });
       }
       if (!account.command) continue;
       for (const session of snapshot.sessions.filter(s=>!s.current && !s.ambiguous && !blocked.has(deviceModel(s.device)))) {
@@ -496,7 +527,8 @@ class SecurityObserver {
         const account = d.observers.find(observer => observer.id === id)?.accounts.find(account => account.id === job.accountId);
         this.notice(d,id,[job.reason === "blocked_device" ? "⚠️ CIERRE DE DISPOSITIVO BLOQUEADO PENDIENTE" : "⚠️ CIERRE POR VENCIMIENTO PENDIENTE",
           `Cuenta: ${account?.alias || "Desconocida"}`, ...(job.reason === "blocked_device" ? [`Modelo: ${job.blockedDevice}`] : []),
-          "Cierre sin confirmar. Revisa el historial."].join("\n"));
+          memberBrief(account && this.sessionMember(id, account, { key: job.sessionKey, ambiguous: job.ambiguous }, d)),
+          `Revisión: ${noticeTime(this.now())}`, "Cierre sin confirmar. Revisa el historial."].join("\n"));
       }
     });
     return {ok:true};
@@ -512,7 +544,8 @@ class SecurityObserver {
         acceptedAt: new Date(this.now()).toISOString(), expiresAt: utc(event.expiresAt, true),
         memberId: event.memberId ? identifier(event.memberId) : null,
         memberName: text(event.memberName, 100),
-        whatsappPhone: /^\d{8,15}$/.test(String(event.whatsappPhone || "").replace(/^\+/, "")) ? String(event.whatsappPhone).replace(/^\+/, "") : null });
+        whatsappPhone: whatsappPhone(event.whatsappPhone),
+        whatsappUsername: normalizeWhatsAppUsername(event.whatsappUsername, { allowBare: true }) || null });
       const grant = d.grants.find(g => g.id === event.grantId);
       if (grant) { grant.emissionId = emissionId; grant.sentAt = d.emissions[d.emissions.length - 1].sentAt; grant.expiresAt = d.emissions[d.emissions.length - 1].expiresAt; }
       if (d.emissions.length > 100000) d.emissions.splice(0, d.emissions.length - 100000);
@@ -584,8 +617,8 @@ class SecurityObserver {
           this.notice(d, id, [suspicious ? "⚠️ ACCESO SOSPECHOSO · REVISAR" : "🛡️ EVENTO DE SEGURIDAD",
             `Cuenta: ${e.alias} · ${e.eventType === "sesion_nueva" ? "Nueva sesión observada" : e.eventType === "sesion_observador" ? "Sesión del observador" : e.eventType}`,
             `Dispositivo: ${[e.device, e.os].filter(Boolean).join(" · ") || "no identificado"}`,
-            memberBrief(member), `Código del bot: ${CORRELATION_BRIEF[e.correlation] || "requiere revisión"}`,
-            "Detalle en el historial."
+            memberBrief(member, false), `Código del bot: ${CORRELATION_BRIEF[e.correlation] || "requiere revisión"}`,
+            e.occurredAt ? `Acceso: ${noticeTime(e.occurredAt, false)}` : `Detectado: ${noticeTime(e.detectedAt)}`
           ].join("\n"), e.id);
         }
       }
@@ -598,7 +631,9 @@ class SecurityObserver {
     if (!d.observers.find(o => o.id === observerId)?.notifications) return;
     d.notices = d.notices.filter(n => n.state === "pending" || this.now() - n.createdAt < 30 * 86400000);
     if (d.notices.length >= 10000) fail("Cola de notificaciones completa.", 507);
-    d.notices.push({ id: crypto.randomUUID(), observerId, eventId, message, state: "pending", createdAt: this.now() });
+    const notice = { id: crypto.randomUUID(), observerId, eventId, message, state: "pending", createdAt: this.now() };
+    d.notices.push(notice);
+    return notice;
   }
   async tick() {
     if (this.busy) return;

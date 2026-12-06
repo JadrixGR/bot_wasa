@@ -36,7 +36,7 @@ test("el observador autentica, aísla, deduplica y revoca sin revelar secretos",
   await hub.tick(); await hub.tick();
   assert.equal(sent.length, 1); assert.equal(sent[0][0], RECIPIENT);
   assert.match(sent[0][1], /ACCESO SOSPECHOSO/);
-  assert.match(sent[0][1], /Miembro no identificado/);
+  assert.match(sent[0][1], /WhatsApp: no identificado/);
   assert.ok(sent[0][1].split("\n").length <= 6);
   hub.recordEmission("owner", { command: "/gpt01", memberId: "member001", expiresAt: new Date(now + 30000).toISOString(), code: "NO ALMACENAR" });
   hub.events(a.observerId, [{ ...event, id: "event003" }]);

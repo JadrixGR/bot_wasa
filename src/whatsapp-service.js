@@ -536,7 +536,8 @@ class WhatsAppService {
       whatsapp: entry.whatsapp || target
     }).whatsappPhone;
     return { memberId: entry.id, memberName: entry.name || identity.whatsappUsername || whatsappPhone || target,
-      whatsappPhone, maxSessions: entry.maxSessions };
+      whatsappPhone, whatsappUsername: identity.whatsappUsername || entry.whatsappUsername || "",
+      maxSessions: entry.maxSessions };
   }
 
   getAiStatus() {
@@ -1704,7 +1705,7 @@ class WhatsAppService {
     let observerSendAttempted = false;
     try {
       const member = this.#observerMember(check.entry, identity, target);
-      const decision = this.reserveAuthenticatorSession?.({ command: account.command, ...member }) || { allowed: true };
+      const decision = this.reserveAuthenticatorSession?.({ command: account.command, ...member, requestId: commandMessageId }) || { allowed: true };
       if (!decision.allowed) {
         if (decision.message) await this.sendText(target, decision.message);
         return true;
@@ -2186,7 +2187,7 @@ class WhatsAppService {
       // Sending through the owner's command authorizes this recipient, but does
       // not reset an existing member's expiry, linked purchase or device limit.
       const member = this.#observerMember(entry, identity, target);
-      const decision = this.reserveAuthenticatorSession?.({ command: account.command, ...member }) || { allowed: true };
+      const decision = this.reserveAuthenticatorSession?.({ command: account.command, ...member, requestId: commandMessageId }) || { allowed: true };
       if (!decision.allowed) {
         this.store.addLog("authenticator", `Envío 2FA detenido por el límite del miembro con ${account.command}`,
           { command: account.command, authenticatorId: account.id, accessId: entry.id, chatId: target });

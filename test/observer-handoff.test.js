@@ -304,7 +304,7 @@ test("preview es puro; commit entre idiomas conserva asociación, historial y cu
   assert.equal(copied.transferredFrom.eventId, "source-event01"); assert.equal(copied.sessionKey, f.targetKey);
   assert.equal(copied.sourceTime, f.targetDescriptor.sourceTime);
   assert.equal(copied.match.memberId, "member01"); assert.equal(copied.match.timePrecision, "minute");
-  assert.match(hub.reserveSession("owner", { command: "/gpt1", memberId: "member01" }).message, /Ya tienes un dispositivo/);
+  assert.deepEqual(hub.reserveSession("owner", { command: "/gpt1", memberId: "member01" }), { allowed: false, reason: "session_limit" });
   const after = structuredClone(hub.data), afterBytes = fs.readFileSync(hub.file, "utf8");
   assert.equal(f.commit(plan).alreadyCompleted, true);
   assert.deepEqual(hub.data, after); assert.equal(fs.readFileSync(hub.file, "utf8"), afterBytes);

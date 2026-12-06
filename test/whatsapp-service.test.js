@@ -1743,18 +1743,18 @@ test("un cliente autorizado por @usuario recibe el código y registra el uso", a
   assert.match(socket.calls.sent[0].content.text, /481205/);
 });
 
-test("el observador bloquea el código antes de generarlo cuando ya existe una sesión", async () => {
+test("el observador bloquea el código en silencio antes de generarlo cuando ya existe una sesión", async () => {
   const fake=makeFakeBaileys({registered:true}),store=makeStore();
   store.checkAuthenticatorAccess=()=>({allowed:true,entry:{id:"member001",name:"Prueba",maxSessions:1}});
   const account={id:"auth-test",name:"Prueba",service:"ChatGPT Plus",command:"/prueba"};
   let generated=0;
   const service=makeService(fake,{store,authenticator:{findAccountByCommand:()=>account,getFreshCodeByCommand:async()=>{generated++;return null;}},
-    reserveAuthenticatorSession:()=>({allowed:false,message:"Ya tienes un dispositivo conectado a la cuenta."}),
+    reserveAuthenticatorSession:()=>({allowed:false,reason:"session_limit"}),
     sessionDir:path.join(testRuntimeDir,"observer-limit-session"),mediaDir:path.join(testRuntimeDir,"observer-limit-media")});
   await service.initialize();const socket=fake.sockets[0];socket.ev.emit("connection.update",{connection:"open"});await flush();
   socket.ev.emit("messages.upsert",{type:"notify",messages:[{key:{id:"observer-limit",remoteJid:"51911111111@s.whatsapp.net",fromMe:false},message:{conversation:"/prueba"}}]});
   await settleMessageQueue(service);
-  assert.equal(generated,0);assert.equal(socket.calls.sent.length,1);assert.match(socket.calls.sent[0].content.text,/Ya tienes un dispositivo/);
+  assert.equal(generated,0);assert.equal(socket.calls.sent.length,0);
 });
 
 test("propietario y cliente comparten el cupo del mismo WhatsApp, incluido LID y ampliación a dos", async t => {
@@ -1790,7 +1790,7 @@ test("propietario y cliente comparten el cupo del mismo WhatsApp, incluido LID y
   await flush();
   const command = async (id, fromMe, remoteJid) => {
     socket.ev.emit("messages.upsert", { type: "notify", messages: [{
-      key: { id, fromMe, remoteJid }, message: { conversation: "/gpt01" }
+      key: { id, fromMe, remoteJid, remoteJidUsername: "cliente_whatsapp" }, message: { conversation: "/gpt01" }
     }] });
     await settleMessageQueue(service);
   };
@@ -1811,8 +1811,12 @@ test("propietario y cliente comparten el cupo del mismo WhatsApp, incluido LID y
   assert.ok(socket.calls.sent.every(sent => sent.content.text.includes("481205")), "solo se enviaron los dos códigos autorizados");
   assert.deepEqual(reservations.map(r => r.maxSessions), [1, 1, 2, 2]);
   assert.ok(reservations.every(r => r.memberId === entry.id && r.whatsappPhone === "51911111111"));
+  assert.ok(reservations.every(r => r.whatsappUsername === "@cliente_whatsapp" && r.requestId));
   assert.equal(emissions.length, 2);
   assert.ok(emissions.every(e => e.memberId === entry.id && e.whatsappPhone === "51911111111" && e.grantId));
+  assert.ok(emissions.every(e => e.whatsappUsername === "@cliente_whatsapp"));
+  assert.equal(hub.data.notices.length, 2, "los dos intentos que exceden el cupo avisan solo al propietario");
+  assert.ok(hub.data.notices.every(n => /WhatsApp: \+51911111111 · @cliente_whatsapp/.test(n.message)));
   const saved = store.listAuthenticatorAccess(account.id);
   assert.equal(saved.length, 1, "PN y LID no crean dos miembros");
   assert.equal(saved[0].maxSessions, 2);
