@@ -397,6 +397,9 @@ class WhatsAppService {
     mediaDir,
     ai,
     authenticator = null,
+    onAuthenticatorEmission = null,
+    reserveAuthenticatorSession = null,
+    releaseAuthenticatorSession = null,
     baileysLoader = loadBaileys,
     versionResolver = resolveWebVersion,
     qrEncoder = QRCode.toDataURL,
@@ -416,6 +419,9 @@ class WhatsAppService {
     this.mediaDir = path.resolve(mediaDir);
     this.ai = ai;
     this.authenticator = authenticator;
+    this.onAuthenticatorEmission = onAuthenticatorEmission;
+    this.reserveAuthenticatorSession = reserveAuthenticatorSession;
+    this.releaseAuthenticatorSession = releaseAuthenticatorSession;
     this.adminOnly = Boolean(adminOnly);
     this.dicloakAdminService = null;
     this.baileysLoader = baileysLoader;
@@ -514,6 +520,14 @@ class WhatsAppService {
 
   getStatus() {
     return structuredClone(this.status);
+  }
+
+  #recordAuthenticatorEmission(event) {
+    try { this.onAuthenticatorEmission?.(event); }
+    catch (_) {
+      // A telemetry failure must never resend a code that WhatsApp accepted.
+      this.store.addLog("error", "No se pudo registrar la emisión para el observador de seguridad.");
+    }
   }
 
   getAiStatus() {
@@ -1677,7 +1691,12 @@ class WhatsAppService {
       return true;
     }
 
+    let observerGrantId = null;
+    let observerSendAttempted = false;
     try {
+      const decision = this.reserveAuthenticatorSession?.({ command: account.command, memberId: check.entry.id, maxSessions: check.entry.maxSessions }) || { allowed: true };
+      if (!decision.allowed) { await this.sendText(target, decision.message); return true; }
+      observerGrantId = decision.grantId;
       let fresh = await this.authenticator.getFreshCodeByCommand(
         account.command,
         AUTHENTICATOR_SEND_WINDOW
@@ -1694,9 +1713,14 @@ class WhatsAppService {
       );
       if (!fresh) return true;
 
+      const observerSentAt = new Date().toISOString();
+      observerSendAttempted = true;
       await this.#sendMessage(socket, target, {
         text: formatAuthenticatorCodeMessage(fresh)
       });
+      this.#recordAuthenticatorEmission({ command: fresh.command, sentAt: observerSentAt, expiresAt: fresh.expiresAt, grantId: observerGrantId,
+        memberId: check.entry.id, memberName: check.entry.name || customerLabel,
+        whatsappPhone: identity.whatsappPhone || (/^\d+@s\.whatsapp\.net$/.test(target) ? target.split("@")[0] : "") });
       if (commandMessageId) {
         this.store.markCommandMessageProcessed?.(commandMessageId);
       }
@@ -1724,6 +1748,8 @@ class WhatsAppService {
         { command: account.command, authenticatorId: account.id, chatId: target }
       );
       this.store.save();
+    } finally {
+      if (observerGrantId && !observerSendAttempted) this.releaseAuthenticatorSession?.(observerGrantId);
     }
     return true;
   }
@@ -2149,9 +2175,13 @@ class WhatsAppService {
       );
       if (!fresh) return;
 
+      const observerSentAt = new Date().toISOString();
       await this.#sendMessage(socket, target, {
         text: formatAuthenticatorCodeMessage(fresh)
       });
+      this.#recordAuthenticatorEmission({ command: fresh.command, sentAt: observerSentAt, expiresAt: fresh.expiresAt,
+        memberName: "Envío manual del administrador",
+        whatsappPhone: /^\d+@s\.whatsapp\.net$/.test(target) ? target.split("@")[0] : "" });
       if (commandMessageId) {
         this.store.markCommandMessageProcessed?.(commandMessageId);
       }

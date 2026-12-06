@@ -234,6 +234,9 @@ function makeService(fake, options = {}) {
     mediaDir: options.mediaDir || path.join(testRuntimeDir, "media"),
     ai: options.ai || null,
     authenticator: options.authenticator || null,
+    reserveAuthenticatorSession: options.reserveAuthenticatorSession || null,
+    releaseAuthenticatorSession: options.releaseAuthenticatorSession || null,
+    onAuthenticatorEmission: options.onAuthenticatorEmission || null,
     adminOnly: options.adminOnly || false,
     baileysLoader: async () => fake.module,
     versionResolver: options.versionResolver || testVersionResolver,
@@ -1734,6 +1737,20 @@ test("un cliente autorizado por @usuario recibe el código y registra el uso", a
   assert.equal(usage.metadata.command, "/gpt04");
   assert.equal(socket.calls.sent.length, 1);
   assert.match(socket.calls.sent[0].content.text, /481205/);
+});
+
+test("el observador bloquea el código antes de generarlo cuando ya existe una sesión", async () => {
+  const fake=makeFakeBaileys({registered:true}),store=makeStore();
+  store.checkAuthenticatorAccess=()=>({allowed:true,entry:{id:"member001",name:"Prueba",maxSessions:1}});
+  const account={id:"auth-test",name:"Prueba",service:"ChatGPT Plus",command:"/prueba"};
+  let generated=0;
+  const service=makeService(fake,{store,authenticator:{findAccountByCommand:()=>account,getFreshCodeByCommand:async()=>{generated++;return null;}},
+    reserveAuthenticatorSession:()=>({allowed:false,message:"Ya tienes un dispositivo conectado a la cuenta."}),
+    sessionDir:path.join(testRuntimeDir,"observer-limit-session"),mediaDir:path.join(testRuntimeDir,"observer-limit-media")});
+  await service.initialize();const socket=fake.sockets[0];socket.ev.emit("connection.update",{connection:"open"});await flush();
+  socket.ev.emit("messages.upsert",{type:"notify",messages:[{key:{id:"observer-limit",remoteJid:"51911111111@s.whatsapp.net",fromMe:false},message:{conversation:"/prueba"}}]});
+  await settleMessageQueue(service);
+  assert.equal(generated,0);assert.equal(socket.calls.sent.length,1);assert.match(socket.calls.sent[0].content.text,/Ya tienes un dispositivo/);
 });
 
 test("el bot atiende una urgencia por correo y entrega el comando autorizado", async () => {

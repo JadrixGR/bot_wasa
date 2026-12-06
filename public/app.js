@@ -1297,6 +1297,8 @@ function renderAccessList() {
           <strong>${escapeHtml(entry.name || "Cliente")}</strong>
           <span class="muted">${escapeHtml(whatsappIdentityLabel(entry))}</span>
           <span class="muted">${entry.dailyLimit ? `${escapeHtml(entry.dailyLimit)} códigos/día` : "Sin límite diario"}${entry.expiresAt ? ` · vence ${escapeHtml(entry.expiresAt)}` : ""}</span>
+          <span class="muted">${escapeHtml(entry.maxSessions || 1)} sesión(es) permitida(s) con el observador</span>
+          <span class="muted">Vencimiento del observador: ${escapeHtml(entry.observerMembership?.expiryDate || "requiere vincular un registro")} · ${escapeHtml(entry.observerMembership?.source || "")}</span>
           <span class="muted">${escapeHtml(entry.totalSent || 0)} enviados en total${entry.lastSentAt ? ` · último ${escapeHtml(formatDateTime(entry.lastSentAt))}` : ""}</span>
           ${entry.urgentAllowance ? `<span class="muted">⚡ ${escapeHtml(entry.urgentAllowance)} código urgente pendiente</span>` : ""}
         </div>
@@ -1316,6 +1318,8 @@ function resetAccessForm() {
   $("#accessWhatsapp").value = "";
   $("#accessExpiresAt").value = "";
   $("#accessDailyLimit").value = "";
+  $("#accessMaxSessions").value = 1;
+  $("#accessClientId").innerHTML = '<option value="">Detectar coincidencia única</option>' + state.clients.filter(c=>!c.archived).map(c=>`<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} · ${escapeHtml(whatsappIdentityLabel(c))} · ${escapeHtml(c.product)} · ${escapeHtml(c.expiryDate)}</option>`).join("");
   $("#accessNotes").value = "";
   $("#accessActive").checked = true;
   $("#saveAccessButton").textContent = "Autorizar cliente";
@@ -1354,6 +1358,8 @@ async function saveAccess(event) {
     whatsapp: $("#accessWhatsapp").value,
     expiresAt: $("#accessExpiresAt").value || null,
     dailyLimit: Number($("#accessDailyLimit").value) || 0,
+    maxSessions: Number($("#accessMaxSessions").value) || 1,
+    clientId: $("#accessClientId").value,
     active: $("#accessActive").checked,
     notes: $("#accessNotes").value
   };
@@ -3696,6 +3702,8 @@ function bindEvents() {
       $("#accessWhatsapp").value = entry.whatsapp || "";
       $("#accessExpiresAt").value = entry.expiresAt || "";
       $("#accessDailyLimit").value = entry.dailyLimit || "";
+      $("#accessMaxSessions").value = entry.maxSessions || 1;
+      $("#accessClientId").value = entry.clientId || "";
       $("#accessNotes").value = entry.notes || "";
       $("#accessActive").checked = entry.active !== false;
       $("#saveAccessButton").textContent = "Guardar cambios";

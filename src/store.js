@@ -155,6 +155,8 @@ function normalizeAuthenticatorAccessEntry(entry) {
     name: String(base.name || "").trim().slice(0, 120),
     ...identity,
     active: base.active !== false,
+    maxSessions: Number.isInteger(Number(base.maxSessions)) && Number(base.maxSessions) >= 1 && Number(base.maxSessions) <= 20 ? Number(base.maxSessions) : 1,
+    clientId: String(base.clientId || "").trim(),
     expiresAt: String(base.expiresAt || "").trim() || null,
     dailyLimit:
       Number.isSafeInteger(Number(base.dailyLimit)) && Number(base.dailyLimit) > 0
@@ -2197,6 +2199,7 @@ class JsonStore {
     if (!entry.whatsapp) {
       throw new Error("Ingresa un número o @usuario de WhatsApp válido.");
     }
+    if (entry.clientId && !this.data.clients.some(c=>c.id===entry.clientId && identitiesOverlap(c,entry))) throw new Error("El registro vinculado debe pertenecer al mismo WhatsApp.");
     const duplicate = this.data.authenticatorAccess.find(
       (item) =>
         item.accountId === accountId && identitiesOverlap(item, entry)
@@ -2232,6 +2235,7 @@ class JsonStore {
     if (!updated.whatsapp) {
       throw new Error("Ingresa un número o @usuario de WhatsApp válido.");
     }
+    if (updated.clientId && !this.data.clients.some(c=>c.id===updated.clientId && identitiesOverlap(c,updated))) throw new Error("El registro vinculado debe pertenecer al mismo WhatsApp.");
     const duplicate = this.data.authenticatorAccess.find(
       (entry) =>
         entry.id !== id &&
@@ -2297,6 +2301,30 @@ class JsonStore {
       }
     }
     return { allowed: true, reason: "ok", entry };
+  }
+
+  observerMembership(command, memberId) {
+    const account=(this.data.authenticatorAccounts || []).find(a=>a.command===command);
+    const entry=(this.data.authenticatorAccess || []).find(a=>a.id===memberId && a.accountId===account?.id);
+    if (!entry) return null;
+    const candidates=this.data.clients.filter(c=>!c.archived && identitiesOverlap(c,entry));
+    let linked=entry.clientId ? candidates.find(c=>c.id===entry.clientId) : null;
+    let source=linked ? "cliente vinculado" : "";
+    if (!entry.clientId) {
+      const names=[account.email,account.name,account.command].filter(Boolean).map(x=>String(x).trim().toLowerCase().replace(/^\//,""));
+      const exact=candidates.filter(c=>names.includes(String(c.accountReference || "").trim().toLowerCase().replace(/^\//,"")));
+      const sameService=candidates.filter(c=>/chat\s*gpt/i.test(account.service || "") && /chat\s*gpt/i.test(c.product || ""));
+      if (exact.length===1) linked=exact[0];
+      else if (!exact.length && sameService.length===1) linked=sameService[0];
+      if (linked) source="coincidencia única con la lista de clientes";
+    }
+    // An explicit client link follows renewals live, rather than copying its old date.
+    const expiryDate=linked?.expiryDate || (!entry.clientId ? entry.expiresAt : null);
+    const today=todayInTimeZone(process.env.BOT_TIMEZONE || "America/Lima");
+    const valid=/^\d{4}-\d{2}-\d{2}$/.test(expiryDate || "");
+    return { memberId:entry.id, name:entry.name, clientId:linked?.id || null, expiryDate:valid ? expiryDate : null,
+      expired:valid && compareDateOnly(expiryDate,today)<0, source:source || (valid ? "fecha del acceso" : "requiere vincular un registro"),
+      revision:crypto.createHash("sha256").update(JSON.stringify([entry.id,linked?.id,expiryDate,linked?.updatedAt,entry.updatedAt])).digest("hex") };
   }
 
   authorizeAuthenticatorAccess(accountId, identityInput, input = {}) {

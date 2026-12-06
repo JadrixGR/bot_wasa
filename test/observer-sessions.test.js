@@ -1,0 +1,75 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { SecurityObserver } = require("../src/security-observer");
+
+test("limita sesiones, reserva solicitudes simultáneas y libera el cupo tras cerrar sesión", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gso-sessions-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  let now = Math.floor((Date.now() - 3600000) / 60000) * 60000;
+  const hub = new SecurityObserver({ directory, now: () => now, getBot: () => null });
+  const observer = hub.register("PC"), id = observer.observerId;
+  hub.setAccounts(id, [{ id: "account01", alias: "GPT01", command: "/gpt01" }]);
+  const request = { command: "/gpt01", memberId: "member001", maxSessions: 1 };
+  assert.equal(hub.reserveSession("owner", request).allowed, false, "no asumir una lista vacía sin lectura");
+  assert.equal(hub.reserveSession("otro-usuario", request).allowed, true);
+  assert.equal(hub.reserveSession("owner", { ...request, command: "/otra" }).allowed, true);
+  const current = { key: "a".repeat(64), current: true }, customer = { key: "b".repeat(64), current: false };
+  const snapshot = sessions => hub.setSnapshots(id, [{ accountId: "account01", capturedAt: new Date(now).toISOString(), sessions }]);
+  snapshot([current]);
+  const grant = hub.reserveSession("owner", request);
+  assert.equal(grant.allowed, true);
+  assert.equal(hub.reserveSession("owner", request).allowed, false, "dos peticiones no obtienen el mismo cupo");
+  hub.recordEmission("owner", { ...request, grantId: grant.grantId, sentAt: new Date(now).toISOString(), expiresAt: new Date(now + 30000).toISOString() });
+  now += 1000;
+  hub.events(id, [{ id: "event001", accountId: "account01", eventType: "sesion_nueva", source: "browser", state: "REQUIERE REVISIÓN", sessionKey: customer.key, occurredAt: new Date(now - 1000).toISOString(), detectedAt: new Date(now).toISOString() }]);
+  snapshot([current, customer]);
+  assert.match(hub.reserveSession("owner", request).message, /Ya tienes un dispositivo/);
+  const second = hub.reserveSession("owner", { ...request, maxSessions: 2 });
+  assert.equal(second.allowed, true);
+  hub.releaseSession(second.grantId);
+  now += 1000;
+  snapshot([current]);
+  const renewed = hub.reserveSession("owner", request);
+  assert.equal(renewed.allowed, true, "el cierre confirmado libera el cupo sin esperar otro mes");
+  hub.releaseSession(renewed.grantId);
+  now += 301000;
+  assert.equal(hub.reserveSession("owner", request).allowed, false, "una lectura antigua no confirma sesiones actuales");
+});
+
+test("rechaza cambios de contenido con el mismo identificador y no alerta el histórico previo a la conexión", t => {
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),"gso-events-"));
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const hub=new SecurityObserver({directory,getBot:()=>null});
+  const {observerId}=hub.register("PC");
+  hub.setAccounts(observerId,[{id:"account01",alias:"GPT01"}]);
+  const event={id:"event001",accountId:"account01",source:"manual",state:"PENDIENTE",eventType:"revision_manual",detectedAt:new Date(Date.now()-60000).toISOString()};
+  hub.events(observerId,[event]);hub.events(observerId,[event]);
+  assert.equal(hub.data.notices.length,0);
+  assert.throws(()=>hub.events(observerId,[{...event,eventType:"otro"}]),/otro contenido/);
+});
+
+test("un código enviado conserva su cupo hasta una lectura posterior, incluso con telemetría atrasada", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gso-grant-reading-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  let now = Math.floor((Date.now() - 3600000) / 60000) * 60000;
+  const hub = new SecurityObserver({ directory, now: () => now, getBot: () => null });
+  const { observerId: id } = hub.register("PC");
+  hub.setAccounts(id, [{ id: "account01", alias: "GPT01", command: "/gpt01" }]);
+  const current = { key: "a".repeat(64), current: true }, customer = { key: "b".repeat(64), current: false };
+  const snapshot = sessions => hub.setSnapshots(id, [{ accountId: "account01", capturedAt: new Date(now).toISOString(), sessions }]);
+  const request = { command: "/gpt01", memberId: "member001", maxSessions: 1 };
+  snapshot([current]);
+  const grant = hub.reserveSession("owner", request);
+  hub.recordEmission("owner", { ...request, grantId: grant.grantId, sentAt: new Date(now).toISOString(), expiresAt: new Date(now + 30000).toISOString() });
+  now += 181000;
+  assert.equal(hub.reserveSession("owner", request).allowed, false, "el vencimiento del temporizador no confirma una sesión ausente");
+  snapshot([current, customer]);
+  assert.equal(hub.reserveSession("owner", request).allowed, false, "una sesión nueva sin evento sincronizado conserva el cupo");
+  now += 1000;
+  snapshot([current]);
+  assert.equal(hub.reserveSession("owner", request).allowed, true, "una lectura posterior sin sesiones nuevas libera el código no utilizado");
+});

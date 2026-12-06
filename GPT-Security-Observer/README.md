@@ -1,0 +1,87 @@
+# GPT Security Observer
+
+Administrador de Windows y observador independiente para cuentas propias autorizadas. Se integra con el bot existente: no reemplaza clientes, cobros, WhatsApp ni DICloak.
+
+## Arranque y perfiles propios
+
+1. Ejecuta `scripts/install.ps1` con Python 3.13 y Google Chrome instalados. Descarga dependencias desde PyPI y genera `dist/Administrador.exe` y `dist/Observador.exe`.
+2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
+3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
+4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
+5. Consulta **Monitor de seguridad**. `OBSERVANDO` exige una lectura estable de la pantalla; abrir el navegador no demuestra que la cuenta esté conectada.
+
+El programa utiliza Google Chrome y la accesibilidad de Windows, sin extensión ni conexión de depuración. Requiere una sesión de escritorio abierta. La lectura con ventanas minimizadas o Windows bloqueado aún debe verificarse en la PC de destino; una lectura no disponible se indica como tal. No debe suspenderse, apagarse ni perder Internet. Cerrar únicamente el administrador no detiene el observador. **Detener observador** cierra sus navegadores conservando los perfiles.
+
+## Recuperación
+
+El acceso automático escribe el correo y la contraseña carácter por carácter y el código del autenticador dígito por dígito, con una pausa de 120 milisegundos entre caracteres. Elige **Continuar con contraseña** cuando se ofrece y usa exclusivamente el sitio oficial de OpenAI y el perfil asignado a la cuenta. Limita los intentos a dos en treinta minutos y espera un código nuevo cuando quedan menos de ocho segundos de vigencia. Un CAPTCHA, un código por correo obligatorio sin alternativa de contraseña, una contraseña rechazada o aprobación adicional requiere intervención del propietario; no se eluden esas verificaciones.
+
+Las credenciales están cifradas con DPAPI del usuario de Windows fuera del repositorio, en `%LOCALAPPDATA%/GPT Security Observer`. No se sincronizan con Render, GitHub ni WhatsApp. Los datos de sesión permanecen en el perfil del navegador; el programa no exporta cookies ni tokens. La actualización del alcance para permitir credenciales locales fue solicitada expresamente por el propietario.
+
+Una lectura fallida o una sesión del observador cerrada no se interpreta como cierre de las sesiones de los clientes. La sesión actual del observador se diferencia de las demás.
+
+## Integración con Render
+
+El backend de este repositorio incorpora `/api/observer`. En **Conexión con Render**, usa el usuario propietario del panel para registrar la PC. Esa contraseña se usa durante el registro; el programa conserva solamente un token exclusivo cifrado. No hay integración con Gmail porque el propietario no dispone de acceso a ese correo.
+
+Las alertas salen exclusivamente del bot **+51 918 511 721** hacia **+51 921 444 991**. El emisor debe estar conectado y coincidir con ese número. No se utiliza el bot argentino de DICloak como sustituto.
+
+La base SQLite conserva los eventos pendientes durante cortes de Internet. Los envíos son idempotentes. El bot mantiene sus registros del observador en `security-observer.json`, separado del archivo de clientes.
+
+Antes de activar el módulo, el servidor conserva una copia inicial de los archivos de clientes y usuarios en `backups/pre-security-observer-v1`. El registro de la PC no envía alertas por eventos anteriores a esa vinculación. Cuando el correo coincide con una única cuenta del autenticador del bot, la aplicación propone su comando automáticamente en una cuenta local que aún no lo tiene.
+
+## Límite de sesiones por miembro
+
+En el panel del bot, **Autenticador → Accesos → Editar**, configura **Sesiones permitidas con el observador** (1 por defecto, hasta 20). Se aplica a las cuentas del propietario que estén vinculadas por su comando y habilitadas en el observador. Las sesiones anteriores al monitoreo no tienen un solicitante conocido y no se asignan a personas sin evidencia.
+
+Una sesión nueva asociada de forma única por horario ocupa el cupo del solicitante probable. Una lectura estable posterior que ya no incluya esa sesión libera el cupo. Mientras se comprueba el último código enviado, se reserva temporalmente un cupo para impedir solicitudes simultáneas. Las coincidencias ambiguas requieren revisión; no se atribuyen automáticamente a una persona.
+
+Si la cuenta está monitorizada pero no hay una lectura fiable de los últimos cinco minutos, el bot pide esperar o contactar al administrador. Esto evita afirmar que todos salieron cuando se perdió la fuente. Desactivar el monitoreo de esa cuenta suspende este control. Los envíos manuales del propietario quedan como intervención administrativa.
+
+## Vencimientos y cierre individual
+
+En **Autenticador → Accesos**, selecciona el registro de cliente que aporta el vencimiento. Si hay una única coincidencia de WhatsApp y cuenta/producto compatible, se utiliza automáticamente. Con varias compras del mismo cliente se requiere seleccionar el registro correcto. El vínculo lee `expiryDate` en cada comprobación: renovar la compra cambia la fecha efectiva sin copiar fechas antiguas ni basarse en el primer ingreso a ChatGPT.
+
+Se respeta todo el último día pagado según la zona horaria del bot (Lima por defecto). Render prepara el cierre solamente de sesiones asociadas a ese miembro y vuelve a revisar el vencimiento inmediatamente antes de autorizarlo. Una renovación cancela una operación pendiente. El observador identifica una única fila con los mismos datos visibles, protege su propia sesión y solicita únicamente el cierre individual. El resultado se confirma con una lectura estable posterior; una fila ambigua o un cambio de interfaz queda para revisión. Nunca se utiliza «cerrar todas las sesiones».
+
+Las sesiones anteriores al monitoreo no se asignan retroactivamente por conjetura. La asociación temporal de las nuevas sesiones sigue siendo probable; si no hay una correspondencia única no se aplica el cierre automático.
+
+## Precisión y límites
+
+La configuración separa la zona horaria del historial de la zona de esta PC / Chrome (`America/Lima` por defecto): esta última interpreta las horas de las sesiones y debe coincidir con la que muestra el navegador; cambiar la visualización del historial no cambia la correlación.
+
+La emisión de códigos registra segundos y milisegundos, solicitante y vencimiento. La pantalla de ChatGPT puede mostrar solamente minutos: se compara el intervalo de ese minuto con la vigencia exacta del código. Una coincidencia única es una **asociación probable**, no prueba de identidad ni de uso de un TOTP. Varias personas candidatas producen una coincidencia ambigua; los campos desconocidos no se inventan.
+
+La fuente es la interfaz visible, no una API oficial de auditoría. Puede cambiar o mostrar datos aproximados. Ante un formato desconocido el estado es **SIN CONFIRMAR**. El histórico de la aplicación no reconstruye accesos anteriores a su observación.
+
+## API propia
+
+Todas las rutas se encuentran bajo `/api/observer`, requieren HTTPS en producción y evitan caché.
+
+| Ruta | Autorización | Uso |
+|---|---|---|
+| `POST /register` | Propietario del panel | Crear token para una PC |
+| `POST /:id/rotate` | Propietario | Rotar token |
+| `POST /:id/revoke` | Propietario | Revocar PC |
+| `PATCH /:id/notifications` | Propietario | Activar o pausar avisos |
+| `POST /heartbeat` | Token de PC | Disponibilidad del proceso |
+| `PUT /accounts` | Token de PC | Alias y comandos, sin secretos |
+| `PUT /snapshots` | Token de PC | Lecturas estables y referencias locales de sesiones |
+| `PATCH /preferences` | Token de PC | Preferencia de avisos de esa PC |
+| `GET /revocations` | Token de PC | Cierres por vencimiento pendientes en sus cuentas |
+| `POST /revocations/:id/claim` | Token de PC | Revalidar renovación y obtener permiso de 10 segundos |
+| `POST /revocations/:id/result` | Token de PC | Informar intento o revisión; el cierre lo confirma otra lectura |
+| `GET /accounts` | Propietario o token | Cuentas dentro de su alcance |
+| `GET /catalog` | Propietario | Metadatos del autenticador existente |
+| `POST /events` | Token de PC | Lotes idempotentes de hasta 100 eventos |
+| `GET /status` | Propietario o token | Estado de observadores autorizados |
+| `GET /history` | Propietario o token | Historial dentro de su alcance |
+| `GET /notifications` | Propietario | Cola y resultado de avisos |
+
+No registres las cabeceras Authorization ni los datos de los formularios de acceso. Los tokens se rotan o revocan desde una sesión del propietario; nunca se recuperan del historial.
+
+## Inicio con Windows y pruebas
+
+`scripts/startup.ps1 -ExecutablePath "RUTA_COMPLETA\dist\Observador.exe"` configura una tarea al iniciar sesión en Windows, sin privilegios de administrador. Para retirarla utiliza `-Disable`. Mantén el ejecutable y su carpeta en una ubicación estable.
+
+Pruebas locales: `.venv\Scripts\python.exe -m unittest discover -s tests -v`. Pruebas del bot: `npm test` desde la raíz del repositorio. Los datos de las pruebas unitarias usan credenciales públicas de ejemplo en carpetas temporales. Una prueba unitaria exitosa no reemplaza la verificación real de recuperación en el navegador.

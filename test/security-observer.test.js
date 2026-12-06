@@ -1,0 +1,58 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const express = require("express");
+const { SecurityObserver, RECIPIENT } = require("../src/security-observer");
+
+test("el observador autentica, aísla, deduplica y revoca sin revelar secretos", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "security-observer-"));
+  let now = Date.now() - 3600000;
+  const sent = [];
+  let phone = "5493415477391";
+  const hub = new SecurityObserver({ directory, now: () => now,
+    getBot: () => ({ getStatus: () => ({ ready: true, phone }), sendText: async (...args) => sent.push(args) }) });
+  const a = hub.register("PC");
+  const b = hub.register("Otra PC");
+  hub.setAccounts(a.observerId, [{ id: "account01", alias: "GPT01", command: "/gpt01" }]);
+  assert.ok(hub.authenticate(a.token));
+  assert.equal(hub.authenticate("inventado"), null);
+  assert.equal(JSON.stringify(hub.publicStatus()).includes("tokenHash"), false);
+  assert.equal(fs.readFileSync(hub.file, "utf8").includes(a.token), false);
+  const event = { id: "event001", accountId: "account01", source: "browser", state: "REQUIERE REVISIÓN",
+    eventType: "sesion_nueva", occurredAt: new Date(now + 600000).toISOString(), detectedAt: new Date(now + 600000).toISOString() };
+  now += 600000;
+  assert.deepEqual(hub.events(a.observerId, [event, event]).accepted, [event.id, event.id]);
+  assert.equal(hub.data.events.length, 1);
+  assert.equal(hub.data.notices.length, 1);
+  assert.equal(hub.data.events[0].correlation, "SIN EMISIÓN RECIENTE REGISTRADA");
+  assert.throws(() => hub.events(b.observerId, [event]), /Cuenta/);
+  assert.throws(() => hub.events(a.observerId, [{ ...event, id: "event002", state: "VERIFICADO" }]), /evidencia/);
+  assert.throws(() => hub.events(a.observerId, [{ ...event, device: "Bearer abc" }]), /datos/);
+  await hub.tick(); assert.equal(sent.length, 0, "no usar bot argentino");
+  phone = "51918511721";
+  await hub.tick(); await hub.tick();
+  assert.equal(sent.length, 1); assert.equal(sent[0][0], RECIPIENT);
+  assert.match(sent[0][1], /ACCESO SOSPECHOSO/);
+  hub.recordEmission("owner", { command: "/gpt01", memberId: "member001", expiresAt: new Date(now + 30000).toISOString(), code: "NO ALMACENAR" });
+  hub.events(a.observerId, [{ ...event, id: "event003" }]);
+  assert.equal(hub.data.events[1].correlation, "ASOCIACIÓN PROBABLE; USO NO VERIFICABLE");
+  assert.equal(fs.readFileSync(hub.file, "utf8").includes("NO ALMACENAR"), false);
+  const fresh = hub.credentials(a.observerId, false);
+  assert.equal(hub.authenticate(a.token), null);
+  assert.ok(hub.authenticate(fresh.token));
+  hub.credentials(a.observerId, true);
+  assert.equal(hub.authenticate(fresh.token), null);
+  const app = express(); app.use(express.json()); app.use("/api/observer", hub.router(() => null));
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  t.after(() => { server.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${server.address().port}/api/observer`;
+  assert.equal((await fetch(`${base}/status`)).status, 401);
+  const headers = { authorization: `Bearer ${b.token}`, "Content-Type": "application/json" };
+  assert.equal((await fetch(`${base}/register`, { method: "POST", headers, body: "{}" })).status, 403);
+  const status = await (await fetch(`${base}/status`, { headers })).json();
+  assert.equal(status.length, 1); assert.equal(status[0].id, b.observerId);
+});

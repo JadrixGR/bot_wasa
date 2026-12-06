@@ -11,3 +11,10 @@ npm-debug.log*
 integration.*/
 visual.*/
 test-runtime/
+GPT-Security-Observer/.venv/
+GPT-Security-Observer/build/
+GPT-Security-Observer/dist/
+GPT-Security-Observer/release/
+**/__pycache__/
+*.sqlite3*
+*.dpapi

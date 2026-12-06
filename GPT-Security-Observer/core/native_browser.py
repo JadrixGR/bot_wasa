@@ -1,0 +1,265 @@
+"""Perfiles de Chrome normales y lectura de accesibilidad de Windows.
+
+No abre puertos de depuración, no modifica indicadores del navegador ni resuelve
+desafíos de seguridad. Solo actúa sobre procesos iniciados para sus propios perfiles.
+"""
+import os
+import re
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
+from .browser_provider import BrowserProvider
+from .session_parser import parse_sessions, SESSION_URL
+from .recovery import Recovery
+from .security import InstanceLock
+from .session_revoker import SessionRevoker
+
+
+def chrome_executable():
+    import winreg
+    for hive in [winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE]:
+        try:
+            with winreg.OpenKey(hive,r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as key:
+                result=Path(winreg.QueryValueEx(key,"")[0])
+                if result.is_file():return result
+        except OSError:pass
+    for base in [os.environ.get("PROGRAMFILES"),os.environ.get("PROGRAMFILES(X86)"),os.environ.get("LOCALAPPDATA")]:
+        if base:
+            candidate=Path(base)/"Google"/"Chrome"/"Application"/"chrome.exe"
+            if candidate.is_file():return candidate
+    raise RuntimeError("Instala Google Chrome desde su sitio oficial")
+
+
+def page_url(document):
+    # Use the document URL, never an address bar value that can be edited.
+    try:return str(document.iface_value.CurrentValue)
+    except Exception:
+        try:return str(document.legacy_properties().get("Value", ""))
+        except Exception:return ""
+
+
+def enter_gradually(field, value, is_current, pause=time.sleep):
+    """Entrada gradual sobre el campo vinculado, sin teclado global ni portapapeles."""
+    for length in range(1, len(value) + 1):
+        if not is_current():
+            raise RuntimeError("El formulario cambió durante la entrada")
+        field.iface_value.SetValue(value[:length])
+        pause(0.12)
+
+
+class NativeBrowsers:
+    def __init__(self,repo):
+        self.repo=repo
+        self.workers={}
+        self.provider=BrowserProvider(repo)
+        self.recovery=Recovery(repo)
+        self.revoker=SessionRevoker(repo)
+
+    def run(self):
+        while not self.repo.state("stop",False):
+            enabled={a["id"]:a for a in self.repo.accounts() if a["enabled"]}
+            for aid,(thread,stop) in list(self.workers.items()):
+                if aid not in enabled:stop.set()
+                if not thread.is_alive():self.workers.pop(aid,None)
+            for aid,account in enabled.items():
+                if aid not in self.workers:
+                    stop=threading.Event()
+                    worker=threading.Thread(target=self.account_loop,args=(account,stop),daemon=True)
+                    self.workers[aid]=(worker,stop);worker.start()
+            time.sleep(2)
+        for thread,stop in self.workers.values():stop.set()
+        for thread,stop in self.workers.values():thread.join(timeout=5)
+
+    def account_loop(self,account,stop):
+        import pythoncom
+        import psutil
+        pythoncom.CoInitialize()
+        # Import UI Automation after initializing this worker's COM apartment.
+        from pywinauto import Desktop
+        aid=str(uuid.UUID(account["id"]))
+        profile=self.repo.directory/"profiles"/aid/"normal-chrome"
+        profile.mkdir(parents=True,exist_ok=True)
+        lock=InstanceLock(profile/"observer-profile.lock")
+        process=None
+        window=None
+        if not lock.acquire():pythoncom.CoUninitialize();return
+        state=self.repo.browser_state(aid)
+        client_id=state.get("clientId") or str(uuid.uuid4())
+        self.repo.set_browser_state(aid,{**state,"clientId":client_id,"status":"ABRIENDO NAVEGADOR"})
+        last_poll=0
+        launch_time=0
+        last_navigation=0
+        incomplete_since=0
+        try:
+            while not stop.is_set() and not self.repo.state("stop",False):
+                browser_pid=None
+                for candidate in psutil.process_iter(["pid","name"]):
+                    if str(candidate.info.get("name","")).lower()!="chrome.exe":continue
+                    try:
+                        arguments=candidate.cmdline()
+                        if any(arg.startswith("--type=") for arg in arguments):continue
+                        if "--user-data-dir="+str(profile) in arguments:browser_pid=candidate.pid;break
+                    except (psutil.Error,OSError):continue
+                if browser_pid is None:
+                    if time.monotonic()-launch_time<30:
+                        stop.wait(3);continue
+                    process=subprocess.Popen([str(chrome_executable()),"--user-data-dir="+str(profile),"--force-renderer-accessibility","--no-first-run","--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    launch_time=time.monotonic();window=None;stop.wait(5);continue
+                pids={browser_pid}
+                try:pids.update(p.pid for p in psutil.Process(browser_pid).children(recursive=True))
+                except psutil.Error:pass
+                matches=[w for w in Desktop(backend="uia").windows(class_name="Chrome_WidgetWin_1",visible_only=False) if w.process_id() in pids]
+                if not matches:
+                    if time.monotonic()-launch_time>=30:
+                        subprocess.Popen([str(chrome_executable()),"--user-data-dir="+str(profile),"--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        launch_time=time.monotonic()
+                    self.diagnostic(aid,"Esperando la ventana del perfil propio")
+                    stop.wait(3);continue
+                pages=[]
+                for candidate_window in matches:
+                    docs=[]
+                    for candidate_doc in candidate_window.descendants(control_type="Document"):
+                        u=urlsplit(page_url(candidate_doc))
+                        if u.scheme=="https" and u.netloc in {"chatgpt.com","auth.openai.com"}:docs.append((candidate_doc,u))
+                    if len(docs)==1:pages.append((candidate_window,*docs[0]))
+                self.repo.set_state("profile_windows_"+aid,{"owned":len(matches),"officialPages":len(pages)})
+                if not pages:
+                    self.diagnostic(aid,"No se puede identificar la página oficial")
+                    self.unavailable(aid,client_id,"unavailable");stop.wait(5);continue
+                selected=next((page for page in pages if window is not None and page[0].handle==window.handle),None)
+                if selected is None:
+                    selected=next((page for page in pages if page[2].path=="/settings/security"),pages[0])
+                    last_poll=0
+                window,doc,url=selected
+                is_sessions=url.netloc=="chatgpt.com" and url.path=="/settings/security" and parse_qs(url.query).get("view")==["sessions"]
+                is_login=url.netloc=="auth.openai.com" or url.netloc=="chatgpt.com" and url.path=="/auth/login"
+                # Do not read conversations or other account pages.
+                content_root=doc
+                if is_sessions:
+                    headings=[e for e in doc.descendants(control_type="Text") if re.fullmatch(r"Sesiones activas|Active sessions",e.element_info.name or "",re.I)]
+                    if headings:
+                        parent=headings[-1].parent()
+                        for _ in range(8):
+                            if parent.element_info.control_type=="Document":break
+                            section="\n".join(e.window_text() for e in parent.descendants(control_type="Text"))
+                            if re.search(r"ChatGPT (?:Web|Android App|iOS App|Desktop|macOS|Windows)",section) and re.search(r"Sesi[oó]n actual|Current session",section):
+                                content_root=parent;break
+                            parent=parent.parent()
+                content="\n".join(e.window_text() for e in content_root.descendants(control_type="Text")) if is_sessions or is_login else ""
+                if re.search(r"Verifique que es un ser humano|Verify you are human|Un momento|Just a moment",content+doc.window_text(),re.I):
+                    self.diagnostic(aid,"Verificación del sitio pendiente; requiere intervención")
+                    self.unavailable(aid,client_id,"unavailable");stop.wait(10);continue
+                if is_sessions:
+                    if time.monotonic()-last_poll>=int(self.repo.config()["poll_seconds"]):
+                        if last_poll:
+                            reload=[b for b in window.descendants(control_type="Button") if b.element_info.automation_id=="view_1003"]
+                            if len(reload)==1:reload[0].iface_invoke.Invoke();stop.wait(5);last_poll=0;continue
+                        try:
+                            rows=parse_sessions(content)
+                            self.provider.ingest({"accountId":aid,"clientId":client_id,"url":SESSION_URL,"rows":rows,"timezone":self.repo.config()["source_timezone"]})
+                            self.diagnostic(aid,"Lista de sesiones recibida desde Chrome")
+                            # Provider requires two stable observations before reporting success.
+                            if self.repo.browser_state(aid).get("status")=="OBSERVANDO":
+                                last_poll=time.monotonic()
+                                try:
+                                    self.revoker.check(content_root,aid)
+                                    self.repo.set_state("revocation_diagnostic_"+aid,"")
+                                except Exception:self.repo.set_state("revocation_diagnostic_"+aid,"No se pudo confirmar la revisión de vencimientos; se reintentará")
+                            incomplete_since=0
+                        except ValueError as error:
+                            self.diagnostic(aid,"Lectura pendiente: "+str(error))
+                            self.repo.set_state("browser_read_diagnostic_"+aid,{"sessionTitles":len(re.findall(r"ChatGPT (?:Web|Android App|iOS App|Desktop|macOS|Windows)",content)),
+                                "currentLabel":bool(re.search(r"Sesi[oó]n actual|Current session",content)),"scoped":content_root is not doc})
+                            self.unavailable(aid,client_id,"unavailable")
+                            incomplete_since=incomplete_since or time.monotonic()
+                            if time.monotonic()-incomplete_since>60:
+                                reload=[b for b in window.descendants(control_type="Button") if b.element_info.automation_id=="view_1003"]
+                                if len(reload)==1:reload[0].iface_invoke.Invoke()
+                                incomplete_since=time.monotonic();stop.wait(5)
+                elif is_login:
+                    self.unavailable(aid,client_id,"signed_out")
+                    self.login_step(doc,url,content,aid,client_id)
+                else:
+                    if url.netloc=="chatgpt.com" and url.path in {"/","/auth/callback"} and time.monotonic()-last_navigation>60:
+                        # The normal browser routes this URL to this dedicated profile.
+                        # No debugging connection or global keyboard input is required.
+                        subprocess.Popen([str(chrome_executable()),"--user-data-dir="+str(profile),SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        last_navigation=time.monotonic()
+                        self.diagnostic(aid,"Abriendo la lista de sesiones después del acceso")
+                    else:self.diagnostic(aid,"Esperando la pantalla de sesiones activas")
+                    self.unavailable(aid,client_id,"unavailable")
+                stop.wait(3)
+        except Exception:
+            self.diagnostic(aid,"No se pudo leer el perfil; se reintentará")
+            self.repo.log("La lectura de Chrome requiere revisión; no se modificaron sesiones de clientes")
+            stop.wait(30)
+        finally:
+            # Close only windows belonging to this exact dedicated profile.
+            for owned_window in locals().get("matches",[]):
+                try:owned_window.close()
+                except Exception:pass
+            lock.close();pythoncom.CoUninitialize()
+
+    def diagnostic(self,aid,message):self.repo.set_state("browser_diagnostic_"+aid,message)
+
+    def unavailable(self,aid,client_id,reason):
+        self.provider.ingest({"accountId":aid,"clientId":client_id,"url":SESSION_URL,"error":reason})
+
+    def login_step(self,doc,url,content,aid,client_id):
+        if url.scheme!="https" or not (url.netloc=="auth.openai.com" or url.netloc=="chatgpt.com" and url.path=="/auth/login"):
+            return
+        if not self.repo.state("recovery_config_"+aid,{}).get("enabled") or self.repo.state("recovery_"+aid,{}).get("blocked"):
+            return
+        self.repo.set_state("login_stage_"+aid,"autenticador" if "mfa" in url.path else "contraseña" if "password" in url.path else "correo" if "email-verification" in url.path else "acceso")
+        if re.search(r"(?:incorrect|invalid|expired).{0,40}code|code.{0,40}(?:incorrect|invalid|expired)|c[oó]digo.{0,50}(?:incorrecto|inv[aá]lido|no es v[aá]lido|caduc|expir)|(?:incorrecto|inv[aá]lido).{0,30}c[oó]digo",content,re.I):
+            self.recovery.action({"accountId":aid,"clientId":client_id,"phase":"challenge"})
+            self.diagnostic(aid,"El sitio rechazó el código de verificación; revisa la clave del autenticador y la hora de Windows");return
+        # The email verification page offers an official password alternative.
+        # Prefer it before interpreting the email prompt as a mandatory challenge.
+        alternatives=[e for kind in ("Hyperlink","Button") for e in doc.descendants(control_type=kind)
+                      if e.is_enabled() and re.fullmatch(r"Continuar con contrase[nñ]a|Continue with password",e.element_info.name,re.I)]
+        if len(alternatives)==1 and url.netloc=="auth.openai.com":
+            alternatives[0].iface_invoke.Invoke()
+            self.diagnostic(aid,"Continuando con contraseña");return
+        if re.search(r"check your (?:email|inbox)|revisa tu (?:correo|bandeja)|busca en tu bandeja|approve.*(?:app|device)|aprueba.*(?:aplicaci[oó]n|dispositivo)|incorrect password|contrase[nñ]a incorrecta",content,re.I):
+            self.recovery.action({"accountId":aid,"clientId":client_id,"phase":"challenge"})
+            self.diagnostic(aid,"Verificación adicional pendiente del propietario");return
+        phase,field=None,None
+        fields=[candidate for candidate in doc.descendants(control_type="Edit") if candidate.is_enabled()]
+        # Password pages retain a read-only email field. Never choose that earlier step.
+        for name,pattern in [("password",r"contrase[nñ]a|password"),("totp",r"c[oó]digo|code"),("email",r"correo|email")]:
+            if name=="totp" and not re.search(r"authenticator|autenticador|aplicaci[oó]n de autenticaci[oó]n",content,re.I):continue
+            matches=[candidate for candidate in fields if re.search(pattern,candidate.element_info.name,re.I)]
+            if len(matches)==1:phase,field=name,matches[0];break
+        if field is None:self.diagnostic(aid,"Formulario de acceso no reconocido");return
+        buttons=[b for b in doc.descendants(control_type="Button") if re.fullmatch(r"Continuar|Continue|Verify|Verificar|Log in|Iniciar sesi[oó]n|Sign in",b.element_info.name,re.I)]
+        if len(buttons)!=1:return
+        payload={"accountId":aid,"clientId":client_id,"url":url.geturl(),"phase":phase}
+        if phase=="password":
+            # A restored official form can remember the account without an email
+            # submission in this run. Bind that form to one visible email only.
+            addresses=set(re.findall(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}",content))
+            for candidate in doc.descendants(control_type="Edit"):
+                if re.search(r"correo|email",candidate.element_info.name,re.I):
+                    try:
+                        value=str(candidate.iface_value.CurrentValue).strip()
+                        if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",value):addresses.add(value)
+                    except Exception:pass
+            if len(addresses)==1:payload["rememberedEmail"]=next(iter(addresses))
+        result=self.recovery.action(payload)
+        if result.get("status")!="CONTINUAR":self.diagnostic(aid,"Recuperación: "+result.get("status","SIN CONFIRMAR"));return
+        try:
+            # COM ValuePattern avoids clipboard, global keystrokes and action logging.
+            enter_gradually(field,result["value"],lambda:not self.repo.state("stop",False) and page_url(doc)==url.geturl())
+            # Protected password fields may deliberately refuse read-back.
+            if phase!="password" and str(field.iface_value.CurrentValue)!=result["value"]:
+                self.diagnostic(aid,"El formulario no confirmó la entrada; requiere revisión");return
+            result["value"]=""
+            buttons[0].iface_invoke.Invoke()
+            self.diagnostic(aid,"Paso de acceso enviado; esperando respuesta")
+        except Exception:
+            self.diagnostic(aid,"Chrome requiere completar este paso manualmente")
+        finally:result.clear()

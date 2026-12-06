@@ -21,6 +21,8 @@ const {
 const { AiService } = require("./ai-service");
 const { AuthenticatorService } = require("./authenticator-service");
 const { WhatsAppService } = require("./whatsapp-service");
+const { SecurityObserver } = require("./security-observer");
+const { backupBeforeObserver } = require("./observer-backup");
 const { ReminderScheduler, fillTemplate } = require("./scheduler");
 const {
   daysBetween,
@@ -52,6 +54,14 @@ const dicloak = new Dicloak(rootDataDir);
 const dicloakHttp = new DicloakHttpClient();
 const stores = new Map();
 const tenants = new Map();
+backupBeforeObserver(rootDataDir, accounts);
+const securityObserver = new SecurityObserver({
+  directory: rootDataDir,
+  getBot: () => tenants.get("owner")?.whatsapp,
+  getMembership: (command,memberId) => getStore(accounts.list().find(u=>u.id==="owner")).observerMembership(command,memberId),
+  getCatalog: () => (getStore(accounts.list().find(u => u.id === "owner")).data.authenticatorAccounts || [])
+    .map(a => ({ id: a.id, alias: a.name, command: a.command, service: a.service, email: a.email }))
+});
 
 function getStore(user) {
   if (user.role === "dicloak") throw new Error("La cuenta Dicloak solo accede a sus ingresos.");
@@ -93,7 +103,10 @@ const whatsapp = new WhatsAppService({
   sessionDir,
   mediaDir,
   ai,
-  authenticator
+  authenticator,
+  onAuthenticatorEmission: event => securityObserver.recordEmission(user.id, event),
+  reserveAuthenticatorSession: input => securityObserver.reserveSession(user.id, input),
+  releaseAuthenticatorSession: grantId => securityObserver.releaseSession(grantId)
 });
 let dicloakWhatsapp = null;
 if (user.id === "owner") {
@@ -390,7 +403,10 @@ app.delete("/api/authenticator/:id", requireAuth, noStore, (req, res) => {
 });
 
 app.get("/api/authenticator/access", requireAuth, noStore, (req, res) => {
-  res.json({ access: store.listAuthenticatorAccess(req.query.accountId || null) });
+  res.json({ access: store.listAuthenticatorAccess(req.query.accountId || null).map(entry=>{
+    const account=(store.data.authenticatorAccounts || []).find(a=>a.id===entry.accountId);
+    return {...entry, observerMembership:account ? store.observerMembership(account.command,entry.id) : null};
+  }) });
 });
 
 app.get("/api/authenticator/usage", requireAuth, noStore, (req, res) => {
@@ -1525,6 +1541,7 @@ app.post("/api/auth/logout", (req, res) => {
   req.session = null;
   res.json({ ok: true });
 });
+app.use("/api/observer", securityObserver.router(req => accounts.session(req.session?.token)));
 app.use("/api/admin", requireAuth, (req, res, next) => {
   if (req.user.role !== "admin") return res.status(403).json({ error: "Solo el administrador puede gestionar usuarios." });
   next();
@@ -1569,6 +1586,8 @@ async function shutdownTenants() {
 }
 
 if (require.main === module) {
+const observerTimer = setInterval(() => securityObserver.tick().catch(() => console.warn("No se pudo procesar la cola del observador.")), 15000);
+observerTimer.unref();
 const server = app.listen(port, "0.0.0.0", () => {
   console.log(`JadrixServs V${appVersion} disponible en el puerto ${port}`);
   if (process.env.NODE_ENV === "production" && !persistentDiskConfigured) {
@@ -1598,6 +1617,7 @@ let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(observerTimer);
   const forcedExit = setTimeout(() => process.exit(1), 8000);
   forcedExit.unref();
   await shutdownTenants().catch(() => undefined);
