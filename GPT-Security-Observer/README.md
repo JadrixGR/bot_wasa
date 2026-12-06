@@ -4,13 +4,19 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Ejecuta `scripts/install.ps1` con Python 3.13 y Google Chrome instalados. Descarga dependencias desde PyPI y genera `dist/Administrador.exe` y `dist/Observador.exe`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.0.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
 5. Consulta **Monitor de seguridad**. `OBSERVANDO` exige una lectura estable de la pantalla; abrir el navegador no demuestra que la cuenta esté conectada.
 
-El programa utiliza Google Chrome y la accesibilidad de Windows, sin extensión ni conexión de depuración. Requiere una sesión de escritorio abierta. La lectura con ventanas minimizadas o Windows bloqueado aún debe verificarse en la PC de destino; una lectura no disponible se indica como tal. No debe suspenderse, apagarse ni perder Internet. Cerrar únicamente el administrador no detiene el observador. **Detener observador** cierra sus navegadores conservando los perfiles.
+El programa utiliza Google Chrome y la accesibilidad de Windows, sin extensión ni conexión de depuración. Requiere una sesión de escritorio abierta. El modo de segundo plano está activado por defecto: conserva la lectura sin ocupar la pantalla ni tomar el foco. En **Cuentas registradas**, **Ver navegador** permite intervenir y **Segundo plano** vuelve a ocultar ese perfil. El funcionamiento con Windows bloqueado aún debe verificarse en la PC de destino; una lectura no disponible se indica como tal. No debe suspenderse, apagarse ni perder Internet. Cerrar únicamente el administrador no detiene el observador. **Detener observador** cierra sus navegadores conservando los perfiles.
+
+## Bloqueos y avisos técnicos
+
+La política de Render incluye los modelos `CRT-LX3` y `23100RN82L`. **Bloqueos** muestra la lista sincronizada. Se aplica a cualquier sesión que muestre exactamente uno de esos modelos, incluso en la referencia inicial; nunca a la sesión actual del observador. Cada cierre se ejecuta individualmente y requiere confirmación mediante una lectura posterior. La notificación incluye el miembro y su WhatsApp únicamente cuando existe una asociación probable única; en caso contrario indica que no se identificó al miembro.
+
+`fuente_no_disponible` significa que el observador no pudo leer la pantalla, no que un cliente haya iniciado sesión o pedido un código. La notificación técnica espera tres minutos de interrupción sostenida, se cancela si vuelve una lectura válida y no se repite durante el mismo episodio. Entre episodios del mismo tipo se exige un mínimo de diez minutos. La pérdida de la propia sesión del observador tiene un aviso separado. Todos estos eventos se conservan en el historial; las alertas de accesos nuevos y bloqueos mantienen su tratamiento independiente.
 
 ## Recuperación
 
@@ -68,7 +74,9 @@ Todas las rutas se encuentran bajo `/api/observer`, requieren HTTPS en producci�
 | `PUT /accounts` | Token de PC | Alias y comandos, sin secretos |
 | `PUT /snapshots` | Token de PC | Lecturas estables y referencias locales de sesiones |
 | `PATCH /preferences` | Token de PC | Preferencia de avisos de esa PC |
-| `GET /revocations` | Token de PC | Cierres por vencimiento pendientes en sus cuentas |
+| `GET /policies` | Propietario o token | Modelos de dispositivos bloqueados |
+| `PUT /policies` | Propietario | Modificar la lista de modelos bloqueados |
+| `GET /revocations` | Token de PC | Cierres por vencimiento o modelo bloqueado pendientes en sus cuentas |
 | `POST /revocations/:id/claim` | Token de PC | Revalidar renovación y obtener permiso de 10 segundos |
 | `POST /revocations/:id/result` | Token de PC | Informar intento o revisión; el cierre lo confirma otra lectura |
 | `GET /accounts` | Propietario o token | Cuentas dentro de su alcance |

@@ -17,7 +17,7 @@ ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("dark-blue")
 ROOT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 SECTIONS = ["Panel principal", "Cuentas registradas", "Monitor de seguridad", "Historial de eventos",
-            "Notificaciones", "Conexión con Render", "Configuración", "Registros del sistema"]
+            "Notificaciones", "Conexión con Render", "Configuración", "Registros del sistema", "Bloqueos"]
 
 
 class App(ctk.CTk):
@@ -85,7 +85,7 @@ class App(ctk.CTk):
         self.page = page
         for child in self.main.winfo_children(): child.destroy()
         ctk.CTkLabel(self.main, text=page, font=("Segoe UI", 28, "bold"), anchor="w").pack(fill="x", pady=(0, 8))
-        getattr(self, ["dashboard", "accounts", "monitor", "history", "notifications", "connection", "settings", "logs"][SECTIONS.index(page)])()
+        getattr(self, ["dashboard", "accounts", "monitor", "history", "notifications", "connection", "settings", "logs", "blocked_devices"][SECTIONS.index(page)])()
 
     def dashboard(self):
         alive = time.time() - self.repo.state("worker_seen", 0) < 20
@@ -107,6 +107,9 @@ class App(ctk.CTk):
         self.button(b, "Editar", lambda: self.selected_account(self.account_dialog))
         self.button(b, "Recuperación local", lambda: self.selected_account(self.credentials_dialog))
         self.button(b, "Archivar", lambda: self.selected_account(self.archive))
+        profile_bar=self.bar()
+        self.button(profile_bar,"Ver navegador",lambda:self.selected_account(lambda a:self.repo.set_state("browser_visible_"+a["id"],True)))
+        self.button(profile_bar,"Segundo plano",lambda:self.selected_account(lambda a:self.repo.set_state("browser_visible_"+a["id"],False)))
         accounts = self.repo.accounts()
         self.accounts_tree = self.table(["Alias", "Correo", "Comando del bot", "Monitoreo", "Recuperación"],
           [[a["alias"], a["email"], a["command"], "Activo" if a["enabled"] else "Desactivado", "Configurada" if self.vault.exists(a["id"]) else "Sin credenciales"] for a in accounts], [a["id"] for a in accounts])
@@ -252,6 +255,17 @@ class App(ctk.CTk):
         self.button(self.bar(),"Abrir panel del bot",lambda:webbrowser.open(self.repo.config()["url"]))
         self.table(["Cuenta","Evento","Estado"],[[e["alias"],e["eventType"],e["state"]] for e in self.repo.events(100) if e["eventType"]!="referencia_inicial"])
 
+    def blocked_devices(self):
+        policy=self.repo.state("security_policy",{})
+        self.line(self.main,"Estas reglas se aplican a las sesiones de las cuentas observadas. Al detectar un modelo bloqueado, se solicita su cierre individual y se confirma con una nueva lectura.",False)
+        self.line(self.main,"El aviso incluye el WhatsApp asociado cuando existe una coincidencia única; de lo contrario indica que el miembro no está identificado.")
+        self.line(self.main,"Última actualización: "+str(policy.get("updatedAt","Pendiente: vincula Render e inicia el observador para cargar la lista.")))
+        def refresh():
+            self.repo.set_state("sync_now",True)
+            self.after(2000,lambda:self.show("Bloqueos") if self.page=="Bloqueos" else None)
+        self.button(self.bar(),"Actualizar lista",refresh)
+        self.table(["Modelo bloqueado","Acción"],[[model,"Cerrar sesión y avisar por WhatsApp"] for model in policy.get("blockedDevices",[])])
+
     def connection(self):
         self.line(self.main,"Vincula mediante la cuenta propietaria del panel. Su contraseña se utiliza una sola vez; solo el token del observador se guarda cifrado.")
         entries={}
@@ -280,11 +294,13 @@ class App(ctk.CTk):
         for key,label in [("timezone","Zona horaria para mostrar el historial"),("source_timezone","Zona horaria de esta PC / Chrome"),("heartbeat_seconds","Comunicación con Render (segundos)"),("poll_seconds","Lectura del navegador (segundos)"),("timeout_seconds","Tiempo de espera HTTPS"),("retries","Intensidad de reintentos (1–10)"),("retention_days","Retención de eventos sincronizados (días)")]:
             row=self.bar();ctk.CTkLabel(row,text=label,width=370,anchor="w").pack(side="left");e=ctk.CTkEntry(row);e.pack(side="left");e.insert(0,str(config[key]));entries[key]=e
         autostart=ctk.BooleanVar(value=bool(config.get("autostart",False)));notifications=ctk.BooleanVar(value=bool(config["notifications"]))
+        background=ctk.BooleanVar(value=bool(config["background_browser"]))
         ctk.CTkCheckBox(self.main,text="Iniciar observador al iniciar sesión en Windows",variable=autostart).pack(anchor="w",pady=7)
         ctk.CTkCheckBox(self.main,text="Enviar alertas de seguridad al WhatsApp autorizado",variable=notifications).pack(anchor="w",pady=7)
+        ctk.CTkCheckBox(self.main,text="Observar en segundo plano sin mostrar las ventanas de Chrome",variable=background).pack(anchor="w",pady=7)
         def save():
             try:
-                self.apply_settings({**{k:e.get() if k in {"timezone","source_timezone"} else int(e.get()) for k,e in entries.items()},"autostart":autostart.get(),"notifications":notifications.get()})
+                self.apply_settings({**{k:e.get() if k in {"timezone","source_timezone"} else int(e.get()) for k,e in entries.items()},"autostart":autostart.get(),"notifications":notifications.get(),"background_browser":background.get()})
                 messagebox.showinfo("Configuración","Guardada. Se aplicará en la siguiente consulta.")
             except Exception:messagebox.showerror("Configuración","No se guardó la configuración. Revisa los intervalos, la zona horaria y la disponibilidad del inicio automático de Windows.")
         self.button(self.bar(),"Guardar configuración",save)

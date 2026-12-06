@@ -16,6 +16,7 @@ from .session_parser import parse_sessions, SESSION_URL
 from .recovery import Recovery
 from .security import InstanceLock
 from .session_revoker import SessionRevoker
+from .background_window import WindowBackground, CHROME_BACKGROUND_ARGUMENTS
 
 
 def chrome_executable():
@@ -56,7 +57,11 @@ class NativeBrowsers:
         self.workers={}
         self.provider=BrowserProvider(repo)
         self.recovery=Recovery(repo)
-        self.revoker=SessionRevoker(repo)
+        self.revoker=SessionRevoker(repo,should_continue=self.worker_active)
+
+    def worker_active(self,account_id):
+        worker=self.workers.get(account_id)
+        return bool(worker and not worker[1].is_set())
 
     def run(self):
         while not self.repo.state("stop",False):
@@ -85,6 +90,7 @@ class NativeBrowsers:
         lock=InstanceLock(profile/"observer-profile.lock")
         process=None
         window=None
+        presentation=WindowBackground()
         if not lock.acquire():pythoncom.CoUninitialize();return
         state=self.repo.browser_state(aid)
         client_id=state.get("clientId") or str(uuid.uuid4())
@@ -106,7 +112,7 @@ class NativeBrowsers:
                 if browser_pid is None:
                     if time.monotonic()-launch_time<30:
                         stop.wait(3);continue
-                    process=subprocess.Popen([str(chrome_executable()),"--user-data-dir="+str(profile),"--force-renderer-accessibility","--no-first-run","--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    process=subprocess.Popen([str(chrome_executable()),*CHROME_BACKGROUND_ARGUMENTS,"--user-data-dir="+str(profile),"--force-renderer-accessibility","--no-first-run","--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     launch_time=time.monotonic();window=None;stop.wait(5);continue
                 pids={browser_pid}
                 try:pids.update(p.pid for p in psutil.Process(browser_pid).children(recursive=True))
@@ -114,12 +120,15 @@ class NativeBrowsers:
                 matches=[w for w in Desktop(backend="uia").windows(class_name="Chrome_WidgetWin_1",visible_only=False) if w.process_id() in pids]
                 if not matches:
                     if time.monotonic()-launch_time>=30:
-                        subprocess.Popen([str(chrome_executable()),"--user-data-dir="+str(profile),"--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        subprocess.Popen([str(chrome_executable()),*CHROME_BACKGROUND_ARGUMENTS,"--user-data-dir="+str(profile),"--force-renderer-accessibility","--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                         launch_time=time.monotonic()
                     self.diagnostic(aid,"Esperando la ventana del perfil propio")
                     stop.wait(3);continue
                 pages=[]
+                background=self.repo.config()["background_browser"] and not self.repo.state("browser_visible_"+aid,False)
                 for candidate_window in matches:
+                    view=presentation.apply(candidate_window.handle,background)
+                    self.repo.set_state("browser_window_"+aid,{**view,"checkedAt":time.time()})
                     docs=[]
                     for candidate_doc in candidate_window.descendants(control_type="Document"):
                         u=urlsplit(page_url(candidate_doc))
@@ -150,6 +159,7 @@ class NativeBrowsers:
                             parent=parent.parent()
                 content="\n".join(e.window_text() for e in content_root.descendants(control_type="Text")) if is_sessions or is_login else ""
                 if re.search(r"Verifique que es un ser humano|Verify you are human|Un momento|Just a moment",content+doc.window_text(),re.I):
+                    self.repo.set_state("browser_visible_"+aid,True)
                     self.diagnostic(aid,"Verificación del sitio pendiente; requiere intervención")
                     self.unavailable(aid,client_id,"unavailable");stop.wait(10);continue
                 if is_sessions:
@@ -165,9 +175,9 @@ class NativeBrowsers:
                             if self.repo.browser_state(aid).get("status")=="OBSERVANDO":
                                 last_poll=time.monotonic()
                                 try:
-                                    self.revoker.check(content_root,aid)
+                                    if self.revoker.check(content_root,aid):last_poll=0
                                     self.repo.set_state("revocation_diagnostic_"+aid,"")
-                                except Exception:self.repo.set_state("revocation_diagnostic_"+aid,"No se pudo confirmar la revisión de vencimientos; se reintentará")
+                                except Exception:self.repo.set_state("revocation_diagnostic_"+aid,"No se pudo confirmar la revisión de cierres individuales; se reintentará")
                             incomplete_since=0
                         except ValueError as error:
                             self.diagnostic(aid,"Lectura pendiente: "+str(error))
@@ -186,7 +196,7 @@ class NativeBrowsers:
                     if url.netloc=="chatgpt.com" and url.path in {"/","/auth/callback"} and time.monotonic()-last_navigation>60:
                         # The normal browser routes this URL to this dedicated profile.
                         # No debugging connection or global keyboard input is required.
-                        subprocess.Popen([str(chrome_executable()),"--user-data-dir="+str(profile),SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        subprocess.Popen([str(chrome_executable()),*CHROME_BACKGROUND_ARGUMENTS,"--user-data-dir="+str(profile),SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                         last_navigation=time.monotonic()
                         self.diagnostic(aid,"Abriendo la lista de sesiones después del acceso")
                     else:self.diagnostic(aid,"Esperando la pantalla de sesiones activas")

@@ -1,0 +1,110 @@
+GPT SECURITY OBSERVER — INSTALACIÓN EN LA PC DE USO CONTINUO
+Versión del instalador: 1.0.0
+
+QUÉ NECESITAS
+Windows de 64 bits (Windows 10 u 11), Google Chrome instalado, conexión a Internet
+y una sesión de usuario de Windows abierta. El paquete incluye los programas;
+no necesitas Python, pip ni una extensión de Chrome.
+
+INSTALAR
+1. Copia el instalador a la nueva PC. Si recibiste un ZIP, extráelo primero.
+2. Abre GPT-Security-Observer-Instalador-1.0.0.exe y pulsa Instalar.
+3. Se instalará en:
+   %LOCALAPPDATA%\Programs\GPT Security Observer
+   Encontrarás un acceso directo en el escritorio y en el menú Inicio.
+4. Al terminar se abre el administrador en Conexión con Render.
+   URL: https://whatsapp-qr-render-bot.onrender.com
+   Usa la cuenta propietaria del panel y un nombre como “PC 24 horas”.
+   La contraseña del panel se usa para vincular; solo se conserva un token cifrado.
+
+PREPARAR LAS CUENTAS
+1. En Cuentas registradas, agrega el alias, el correo y el comando exacto del bot
+   (por ejemplo /gpt1). Durante el traslado, deja DESMARCADO “Observar esta cuenta”.
+2. En Recuperación local, guarda la contraseña y la clave permanente del
+   autenticador. No es el código temporal de seis dígitos. Activa la recuperación
+   si quieres que el programa vuelva a entrar cuando pierda su propia sesión.
+3. En Configuración, comprueba “Zona horaria de esta PC / Chrome”. Debe coincidir
+   con la hora del navegador. Para una PC en Perú: America/Lima.
+
+IMPORTANTE: RELEVO DE LA PC ACTUAL
+El traslado a la PC de uso continuo TODAVÍA ESTÁ PENDIENTE. La PC usada para
+las pruebas todavía puede estar observando /gpt1.
+NO inicies el observador de la nueva PC ni habilites esa misma cuenta hasta hacer
+el relevo. Tener dos observadores habilitados con el mismo comando bloquea las
+solicitudes de códigos porque el bot no puede elegir una fuente única.
+
+Cuando la nueva PC esté instalada y vinculada, avisa para coordinar el traslado.
+Primero se deshabilita la cuenta en el observador anterior y se confirma su
+sincronización; después se detiene ese observador y se desactiva su inicio con
+Windows. En la nueva PC se habilita la cuenta y se pulsa Iniciar observador.
+Espera el estado OBSERVANDO y comprueba la sincronización con Render.
+
+No cierres todavía todas las sesiones de los clientes. Si vas a reiniciar el
+registro de accesos, hazlo después de comprobar la nueva PC y las alertas.
+Las asociaciones entre miembros y sesiones de una PC no se transfieren
+automáticamente a otra; las sesiones anteriores pueden requerir un registro nuevo.
+
+FUNCIONAMIENTO TODO EL DÍA
+- Tras completar el relevo, en Configuración activa “Iniciar observador al iniciar
+  sesión en Windows”. Se inicia al entrar a Windows, no antes de iniciar sesión.
+- Mantén la PC encendida, conectada y sin suspensión ni hibernación.
+- El administrador puede cerrarse; el observador funciona por separado.
+- El modo de segundo plano está activado por defecto. Para abrir un perfil, usa
+  Cuentas registradas > Ver navegador; “Segundo plano” vuelve a ocultarlo.
+- La pantalla puede apagarse. No se ha verificado el funcionamiento con Windows
+  bloqueado: no confundas apagar la pantalla con cerrar o bloquear la sesión.
+- El observador utiliza sus propios perfiles de Chrome. Si el sitio solicita una
+  verificación adicional, se necesita intervención en ese perfil.
+- Las alertas del bot configurado salen del +51 918 511 721 al +51 921 444 991.
+
+MIEMBROS Y DISPOSITIVOS
+Cada miembro es el número de WhatsApp autorizado para esa cuenta. Tiene un
+dispositivo por defecto; en el panel del bot, Autenticador > Accesos, puedes
+editar sus sesiones permitidas para autorizar dos o más.
+Si el cliente pide el código o tú usas /gpt1 en su chat, el envío se asocia al
+mismo miembro y respeta su límite. La relación entre una sesión visible y el
+envío del código es una coincidencia probable por horario, no una prueba de
+identidad. Las coincidencias ambiguas requieren revisión.
+
+BLOQUEOS DE DISPOSITIVOS
+Los modelos CRT-LX3 y 23100RN82L están configurados como bloqueados. El bloqueo
+se aplica a las sesiones de esos modelos, no solamente a un miembro concreto.
+Cuando el observador detecta una sesión de uno de esos modelos, solicita su
+cierre individual. Solo informa el cierre confirmado después de una lectura
+posterior que muestre su desaparición o menos sesiones de ese modelo. Si no
+puede confirmarlo, queda pendiente de revisión; no utiliza “cerrar todas”.
+
+El aviso incluye WhatsApp o nombre del miembro únicamente cuando existe una
+asociación probable y única con el código enviado por el bot. Si no se puede
+establecer esa asociación, informa “Miembro no identificado”. El bloqueo por
+modelo sigue aplicándose, pero no se atribuye el dispositivo a una persona
+por conjetura.
+
+AVISOS TÉCNICOS DEL OBSERVADOR
+Un evento “fuente_no_disponible” significa que no se pudo leer la pantalla de
+sesiones. NO demuestra un acceso de un cliente ni que alguien pidió un código.
+La interrupción debe mantenerse al menos 180 segundos antes de avisar por
+WhatsApp. Una misma interrupción se avisa una sola vez; los nuevos avisos del
+mismo tipo para esa cuenta se separan por un mínimo de 10 minutos.
+Los eventos técnicos se conservan en el historial aunque no generen un aviso.
+El aviso de sesión cerrada del propio observador también es técnico: indica
+que debe recuperar su acceso para seguir observando.
+
+DATOS Y CREDENCIALES
+La instalación conserva los datos que ya existan. No elimina clientes del bot,
+no modifica las ventas y no cierra sesiones de WhatsApp ni de ChatGPT.
+Los datos locales se guardan por separado en:
+  %LOCALAPPDATA%\GPT Security Observer
+Las credenciales están cifradas para el usuario de Windows que las guardó.
+No copies archivos .dpapi, perfiles de Chrome ni la base local de la PC anterior
+para intentar trasladar contraseñas o sesiones. Vincula la nueva PC y registra
+las credenciales localmente. Este instalador no contiene cuentas ni secretos.
+
+ACTUALIZAR O VOLVER A INSTALAR
+Detén el observador desde el administrador y cierra la interfaz. Luego ejecuta
+el instalador. Si detecta los programas en uso, te pedirá cerrarlos; no los mata.
+La carpeta de datos se conserva. El inicio automático no se cambia al instalar.
+
+El instalador verifica SHA256 de los archivos incluidos antes de copiarlos.
+Es una compilación local sin firma digital comercial. Conserva el archivo de
+sumas SHA256 entregado junto al paquete para comprobar la copia recibida.

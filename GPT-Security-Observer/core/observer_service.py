@@ -49,8 +49,15 @@ class ObserverService:
             state=self.repo.browser_state(account["id"])
             if account["enabled"] and state.get("status")=="OBSERVANDO":
                 snapshots.append({"accountId":account["id"],"capturedAt":state["capturedAt"],
-                                  "sessions":[{"key":row["fingerprint"],"current":row["current"],"ambiguous":row.get("ambiguousIdentity",False)} for row in state["rows"]]})
+                                  "sessions":[{"key":row["fingerprint"],"current":row["current"],"ambiguous":row.get("ambiguousIdentity",False),"device":row.get("device","")} for row in state["rows"]]})
         client.request("PUT", "snapshots", {"snapshots":snapshots})
+        try:
+            policy=client.request("GET","policies")
+            models=policy.get("blockedDevices")
+            if isinstance(models,list) and len(models)<=100 and all(isinstance(model,str) and 1<=len(model)<=100 for model in models):
+                self.repo.set_state("security_policy",{"blockedDevices":models,"updatedAt":utc_now()})
+        except SyncError:
+            pass  # An older server can still synchronize during a rolling update.
         self.repo.set_state("connection", "CONECTADO")
         self.repo.set_state("last_sync", utc_now())
         self.repo.set_state("last_error", "")

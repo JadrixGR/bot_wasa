@@ -8,6 +8,9 @@ const { correlateSession } = require("./observer-correlation");
 
 const EXPECTED_SENDER = "51918511721";
 const RECIPIENT = "51921444991";
+const DEFAULT_BLOCKED_DEVICES = ["CRT-LX3", "23100RN82L"];
+const TECHNICAL_EVENTS = new Set(["fuente_no_disponible", "observador_sin_sesion"]);
+const TECHNICAL_DEBOUNCE_MS = 10 * 60000;
 const STATES = new Set(["VERIFICADO", "ALERTA RECIBIDA", "PENDIENTE", "SIN CONFIRMAR", "REQUIERE REVISIÓN"]);
 const SOURCES = new Set(["browser", "manual", "import"]);
 const hash = value => crypto.createHash("sha256").update(value).digest("hex");
@@ -23,6 +26,7 @@ function identifier(value) {
   if (!/^[a-zA-Z0-9_-]{8,80}$/.test(String(value || ""))) fail("Identificador inválido.");
   return value;
 }
+const deviceModel = value => text(value, 100).toUpperCase();
 function utc(value, nullable = false) {
   if (nullable && !value) return null;
   if (typeof value !== "string" || !/(Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value))) fail("La fecha necesita zona horaria.");
@@ -45,6 +49,17 @@ class SecurityObserver {
     this.data.snapshots ||= [];
     this.data.grants ||= [];
     this.data.revocations ||= [];
+    this.data.policies ||= { blockedDevices: [...DEFAULT_BLOCKED_DEVICES] };
+    this.data.technicalConditions ||= [];
+    this.data.technicalNotifications ||= [];
+    // Pending notices produced by older versions must not keep using the
+    // client-access template for a failure to read the observer's own browser.
+    const oldTechnicalNotices = this.data.notices.filter(n => n.state === "pending" && !n.technicalType &&
+      this.data.events.some(e => e.id === n.eventId && e.observerId === n.observerId && e.source === "browser" && TECHNICAL_EVENTS.has(e.eventType)));
+    for (const notice of oldTechnicalNotices) {
+      this.data.notices = this.data.notices.filter(n => n.id !== notice.id);
+      this.technicalCondition(this.data, this.data.events.find(e => e.id === notice.eventId && e.observerId === notice.observerId));
+    }
   }
   change(fn) {
     const next = structuredClone(this.data);
@@ -57,6 +72,68 @@ class SecurityObserver {
     return result;
   }
   audit(d, action, observerId) { d.audit.push({ at: new Date(this.now()).toISOString(), action, observerId }); }
+  policies() { return { blockedDevices: [...this.data.policies.blockedDevices] }; }
+  setPolicies(input) {
+    if (!Array.isArray(input?.blockedDevices) || input.blockedDevices.length > 50) fail("Lista de dispositivos inválida.");
+    const blockedDevices = [...new Set(input.blockedDevices.map(deviceModel))];
+    if (blockedDevices.some(model => !model)) fail("El modelo no puede estar vacío.");
+    this.change(d => { d.policies = { blockedDevices }; this.audit(d, "blocked_device_policy_changed", null); });
+    return this.policies();
+  }
+  sessionMember(observerId, account, session, d = this.data) {
+    if (session.ambiguous) return null;
+    const matches = d.events.filter(e => e.observerId === observerId && e.accountId === account.id && e.sessionKey === session.key &&
+      e.source === "browser" && e.eventType === "sesion_nueva" && !e.simulated).map(event => this.correlation(event, account, d));
+    if (!matches.length || matches.some(match => !match.memberId || Date.parse(match.sourceInterval?.end) > this.now()) ||
+      new Set(matches.map(match => match.memberId)).size !== 1) return null;
+    const candidate = matches[0].candidates.find(c => c.memberId === matches[0].memberId || c.whatsappPhone === matches[0].memberId);
+    return candidate ? { memberId: matches[0].memberId, memberName: candidate.memberName, whatsappPhone: candidate.whatsappPhone } : null;
+  }
+  technicalCondition(d, event) {
+    const snapshot = d.snapshots.find(s => s.observerId === event.observerId && s.accountId === event.accountId);
+    if (snapshot && Date.parse(snapshot.capturedAt) >= Date.parse(event.detectedAt)) return;
+    const sameAccount = item => item.observerId === event.observerId && item.accountId === event.accountId;
+    if (event.eventType === "fuente_no_disponible" && d.technicalConditions.some(c => sameAccount(c) && c.type === "observador_sin_sesion")) return;
+    if (event.eventType === "observador_sin_sesion") {
+      d.technicalConditions = d.technicalConditions.filter(c => !sameAccount(c) || c.type !== "fuente_no_disponible");
+      d.notices = d.notices.filter(n => n.state !== "pending" || !sameAccount(n) || n.technicalType !== "fuente_no_disponible");
+    }
+    const current = d.technicalConditions.find(c => sameAccount(c) && c.type === event.eventType);
+    if (current) {
+      if (Date.parse(event.detectedAt) > Date.parse(current.lastDetectedAt)) current.lastDetectedAt = event.detectedAt;
+      return;
+    }
+    d.technicalConditions.push({ observerId: event.observerId, accountId: event.accountId, type: event.eventType,
+      eventId: event.id, firstSeenAt: this.now(), lastDetectedAt: event.detectedAt, notifiedAt: null });
+  }
+  readyTechnicalConditions(d = this.data) {
+    return d.technicalConditions.filter(condition => {
+      const observer = d.observers.find(o => o.id === condition.observerId);
+      if (condition.notifiedAt !== null || !observer || observer.revoked || !observer.notifications ||
+        !observer.accounts.some(a => a.id === condition.accountId && a.enabled)) return false;
+      const delay = condition.type === "fuente_no_disponible" ? 180000 : 0;
+      if (this.now() - condition.firstSeenAt < delay) return false;
+      const previous = d.technicalNotifications.find(n => n.observerId === condition.observerId && n.accountId === condition.accountId && n.type === condition.type);
+      return !previous || this.now() - previous.at >= TECHNICAL_DEBOUNCE_MS;
+    });
+  }
+  queueTechnicalNotices(d) {
+    for (const condition of this.readyTechnicalConditions(d)) {
+      const account = d.observers.find(o => o.id === condition.observerId).accounts.find(a => a.id === condition.accountId);
+      const closed = condition.type === "observador_sin_sesion";
+      this.notice(d, condition.observerId, [closed ? "⚠️ SESIÓN DEL OBSERVADOR CERRADA" : "⚠️ OBSERVADOR: LECTURA INTERRUMPIDA",
+        `Cuenta: ${account.alias}`,
+        closed ? "La sesión del navegador del observador necesita recuperarse para seguir leyendo la cuenta."
+          : "La PC lleva al menos 3 minutos sin poder leer la pantalla de sesiones de esta cuenta.",
+        "Este aviso no es evidencia de un nuevo acceso de un cliente ni de una solicitud de código."].join("\n"), condition.eventId);
+      const notice = d.notices.at(-1);
+      notice.technicalType = condition.type; notice.accountId = condition.accountId;
+      condition.notifiedAt = this.now();
+      d.technicalNotifications = d.technicalNotifications.filter(n => !(n.observerId === condition.observerId &&
+        n.accountId === condition.accountId && n.type === condition.type) && this.now() - n.at < 30 * 86400000);
+      d.technicalNotifications.push({ observerId: condition.observerId, accountId: condition.accountId, type: condition.type, at: this.now() });
+    }
+  }
   register(name) {
     const observerId = crypto.randomUUID();
     const token = `gso_${crypto.randomBytes(32).toString("hex")}`;
@@ -122,13 +199,17 @@ class SecurityObserver {
       if (!observer.accounts.some(a => a.id === s.accountId)) fail("Cuenta no registrada.");
       if (!Array.isArray(s.sessions) || s.sessions.length > 200 || !s.sessions.every(x => /^[a-f0-9]{64}$/.test(x.key) && typeof x.current === "boolean")) fail("Sesiones inválidas.");
       if (s.sessions.filter(x => x.current).length !== 1 || new Set(s.sessions.map(x => x.key)).size !== s.sessions.length) fail("Lectura incompleta.");
-      return { observerId: id, accountId: s.accountId, capturedAt: utc(s.capturedAt), sessions: s.sessions.map(x => ({ key: x.key, current: x.current, ambiguous: x.ambiguous === true })) };
+      return { observerId: id, accountId: s.accountId, capturedAt: utc(s.capturedAt), sessions: s.sessions.map(x => ({ key: x.key, current: x.current, ambiguous: x.ambiguous === true, device: text(x.device, 100) })) };
     });
     this.change(d => { for (const s of normalized) {
       const old = d.snapshots.find(x => x.observerId === id && x.accountId === s.accountId);
       if (old && Date.parse(old.capturedAt) >= Date.parse(s.capturedAt)) continue;
       d.snapshots = d.snapshots.filter(x => x.observerId !== id || x.accountId !== s.accountId);
       d.snapshots.push(s);
+      const recoveredTypes = new Set(d.technicalConditions.filter(c => c.observerId === id && c.accountId === s.accountId &&
+        Date.parse(s.capturedAt) >= Date.parse(c.lastDetectedAt)).map(c => c.type));
+      d.technicalConditions = d.technicalConditions.filter(c => c.observerId !== id || c.accountId !== s.accountId || !recoveredTypes.has(c.type));
+      d.notices = d.notices.filter(n => n.state !== "pending" || n.observerId !== id || n.accountId !== s.accountId || !recoveredTypes.has(n.technicalType));
       // A timer cannot prove a code was unused. Keep its slot until a later
       // reading has either identified the session or confirmed it is absent.
       d.grants = d.grants.filter(g => {
@@ -145,6 +226,23 @@ class SecurityObserver {
         });
       });
       for (const job of d.revocations.filter(j=>j.observerId===id && j.accountId===s.accountId && j.state==="executing")) {
+        if (job.reason === "blocked_device") {
+          if (Date.parse(s.capturedAt) <= job.claimedAt) continue;
+          if (s.sessions.some(session => session.key === job.sessionKey && session.current)) { job.state = "cancelled"; continue; }
+          const remaining = s.sessions.filter(session => !session.current && deviceModel(session.device) === job.blockedDevice).length;
+          if (remaining < job.countBefore || !job.ambiguous && !s.sessions.some(session => session.key === job.sessionKey)) {
+            job.state = "confirmed"; job.confirmedAt = new Date(this.now()).toISOString();
+            this.audit(d, "blocked_device_closed", id);
+            const account = observer.accounts.find(a => a.id === s.accountId);
+            const member = account && this.sessionMember(id, account, { key: job.sessionKey, ambiguous: job.ambiguous }, d);
+            this.notice(d, id, ["🚫 SESIÓN CERRADA · DISPOSITIVO BLOQUEADO", `Cuenta: ${account?.alias || "Desconocida"}`,
+              `Modelo: ${job.blockedDevice}`,
+              member ? `Miembro probable: ${member.memberName || "Nombre no disponible"} · WhatsApp: ${member.whatsappPhone || "Número no disponible"}` : "Miembro no identificado",
+              "Una lectura posterior confirmó la desaparición de la sesión o la reducción de sesiones de este modelo.",
+              ...(member ? ["La asociación por horario es probable; no demuestra quién utilizó el dispositivo."] : [])].join("\n"));
+          }
+          continue;
+        }
         if (!s.sessions.some(x=>x.key===job.sessionKey)) {
           job.state="confirmed";job.confirmedAt=new Date(this.now()).toISOString();this.audit(d,"session_expiry_confirmed",id);
           this.notice(d,id,`🛡️ SESIÓN CERRADA POR VENCIMIENTO\nCuenta: ${observer.accounts.find(a=>a.id===s.accountId)?.alias || "Desconocida"}\nÚltimo día pagado: ${job.expiryDate}\nLa lectura posterior confirmó que la sesión ya no está en la lista.`);
@@ -183,10 +281,30 @@ class SecurityObserver {
   revocations(id) {
     const observer=this.data.observers.find(o=>o.id===id);
     const candidates=[];
-    for (const account of observer.accounts.filter(a=>a.enabled && a.command)) {
+    const blocked = new Set(this.data.policies.blockedDevices);
+    for (const account of observer.accounts.filter(a=>a.enabled)) {
       const snapshot=this.data.snapshots.find(s=>s.observerId===id && s.accountId===account.id);
       if (!snapshot || this.now()-Date.parse(snapshot.capturedAt)>300000) continue;
-      for (const session of snapshot.sessions.filter(s=>!s.current && !s.ambiguous)) {
+      for (const model of blocked) {
+        const sessions = snapshot.sessions.filter(session => !session.current && deviceModel(session.device) === model);
+        if (!sessions.length) continue;
+        const previous = this.data.revocations.filter(j => j.observerId === id && j.accountId === account.id && j.reason === "blocked_device" && j.blockedDevice === model);
+        const existing = previous.find(j => ["pending", "executing", "review"].includes(j.state) &&
+          (j.state === "executing" && (sessions.some(s => s.key === j.sessionKey) || j.ambiguous && sessions.length >= j.countBefore) ||
+            sessions.length === j.countBefore && sessions.some(s => s.key === j.sessionKey)));
+        if (existing) { candidates.push(existing); continue; }
+        const session = sessions[0];
+        const ambiguous = session.ambiguous || previous.some(j => j.ambiguousKeys?.includes(session.key));
+        const member = this.sessionMember(id, account, { ...session, ambiguous });
+        const jobId = hash([id, account.id, "blocked_device", model, session.key, sessions.length, previous.at(-1)?.id || "initial"].join(":"));
+        candidates.push({ id: jobId, observerId: id, accountId: account.id, command: account.command,
+          reason: "blocked_device", blockedDevice: model, sessionKey: session.key, countBefore: sessions.length,
+          ambiguous, ambiguousKeys: sessions.filter(s => s.ambiguous).map(s => s.key),
+          memberId: member?.memberId || null, memberName: member?.memberName || null,
+          whatsappPhone: member?.whatsappPhone || null, state: "pending", createdAt: this.now(), attempts: 0 });
+      }
+      if (!account.command) continue;
+      for (const session of snapshot.sessions.filter(s=>!s.current && !s.ambiguous && !blocked.has(deviceModel(s.device)))) {
         const event=this.data.events.find(e=>e.observerId===id && e.accountId===account.id && e.sessionKey===session.key && e.match?.memberId);
         if (!event) continue;
         const match=this.correlation(event,account);
@@ -214,8 +332,22 @@ class SecurityObserver {
     this.revocations(id);
     const job=this.data.revocations.find(j=>j.id===jobId && j.observerId===id && j.state==="pending");
     if (!job) return {allowed:false};
-    this.change(d=>{const j=d.revocations.find(x=>x.id===jobId);j.state="executing";j.attempts++;j.claimedAt=this.now();this.audit(d,"session_expiry_claimed",id);});
-    return {allowed:true,sessionKey:job.sessionKey,accountId:job.accountId,validUntil:this.now()+10000};
+    let permission;
+    this.change(d=>{
+      const j=d.revocations.find(x=>x.id===jobId);
+      if (j.reason === "blocked_device") {
+        const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === j.accountId);
+        const session = snapshot?.sessions.find(s => s.key === j.sessionKey && !s.current && deviceModel(s.device) === j.blockedDevice);
+        if (!d.policies.blockedDevices.includes(j.blockedDevice) || !session || this.now()-Date.parse(snapshot.capturedAt)>300000) { j.state="cancelled"; return; }
+        j.countBefore = snapshot.sessions.filter(s => !s.current && deviceModel(s.device) === j.blockedDevice).length;
+        j.ambiguous = j.ambiguous || session.ambiguous;
+      }
+      j.state="executing";j.attempts++;j.claimedAt=this.now();
+      this.audit(d,j.reason === "blocked_device" ? "blocked_device_close_claimed" : "session_expiry_claimed",id);
+      permission = {allowed:true,sessionKey:j.sessionKey,accountId:j.accountId,validUntil:this.now()+10000,
+        ...(j.reason === "blocked_device" ? {reason:j.reason,blockedDevice:j.blockedDevice,countBefore:j.countBefore,ambiguous:j.ambiguous} : {})};
+    });
+    return permission || {allowed:false};
   }
   reportRevocation(id,jobId,state) {
     if (!["awaiting_confirmation","review","cancelled"].includes(state)) fail("Resultado inválido.");
@@ -223,7 +355,9 @@ class SecurityObserver {
       const job=d.revocations.find(j=>j.id===jobId && j.observerId===id);
       if (!job) fail("Operación no encontrada.",404);
       if (state!=="awaiting_confirmation" && job.state!=="confirmed") job.state=state;
-      if (state==="review") this.notice(d,id,"⚠️ CIERRE POR VENCIMIENTO PENDIENTE\nEl observador no pudo confirmar la sesión que debe cerrar. Revisa el registro del miembro antes de actuar.");
+      if (state==="review") this.notice(d,id,job.reason === "blocked_device"
+        ? `⚠️ CIERRE DE DISPOSITIVO BLOQUEADO PENDIENTE\nModelo: ${job.blockedDevice}\nEl observador no pudo confirmar el cierre. Revisa la cuenta.`
+        : "⚠️ CIERRE POR VENCIMIENTO PENDIENTE\nEl observador no pudo confirmar la sesión que debe cerrar. Revisa el registro del miembro antes de actuar.");
     });
     return {ok:true};
   }
@@ -253,7 +387,7 @@ class SecurityObserver {
         stored.correlation = stored.match.label;
         if (previousMember && stored.match.memberId !== previousMember) {
           for (const job of d.revocations.filter(j => j.observerId === stored.observerId && j.accountId === stored.accountId &&
-            j.sessionKey === stored.sessionKey && ["pending", "executing"].includes(j.state))) job.state = "cancelled";
+            j.sessionKey === stored.sessionKey && j.reason !== "blocked_device" && ["pending", "executing"].includes(j.state))) job.state = "cancelled";
           this.audit(d, "session_association_requires_review", stored.observerId);
         }
       }
@@ -300,6 +434,7 @@ class SecurityObserver {
         e.correlation = e.match.label;
         d.events.push(e); accepted.push(e.id);
         if (a.enabled && !e.simulated && e.eventType !== "referencia_inicial" && Date.parse(e.detectedAt) >= Date.parse(a.registeredAt)) {
+          if (e.source === "browser" && TECHNICAL_EVENTS.has(e.eventType)) { this.technicalCondition(d, e); continue; }
           const suspicious = e.correlation === "SIN EMISIÓN RECIENTE REGISTRADA";
           this.notice(d, id, [suspicious ? "⚠️ ACCESO SOSPECHOSO · REVISAR" : "🛡️ EVENTO DE SEGURIDAD",
             `Cuenta: ${e.alias}`, `Servicio: ${e.service}`, `Evento: ${e.eventType === "sesion_nueva" ? "Nueva sesión observada" : e.eventType}`,
@@ -315,6 +450,7 @@ class SecurityObserver {
           ].join("\n"), e.id);
         }
       }
+      this.queueTechnicalNotices(d);
       return { accepted };
     });
   }
@@ -328,6 +464,7 @@ class SecurityObserver {
     if (this.busy) return;
     this.busy = true;
     try {
+      if (this.readyTechnicalConditions().length) this.change(d => this.queueTechnicalNotices(d));
       const offline = this.data.observers.filter(o => !o.revoked && o.state === "CONECTADO" && this.now() - Date.parse(o.lastSeen) > 180000);
       if (offline.length) this.change(d => { for (const item of offline) {
         d.observers.find(o => o.id === item.id).state = "SIN CONEXIÓN";
@@ -363,6 +500,8 @@ class SecurityObserver {
     });
     const admin = (req, _res, next) => req.observerAdmin ? next() : next(Object.assign(new Error("Solo el propietario."), { status: 403 }));
     const device = (req, _res, next) => req.observer ? next() : next(Object.assign(new Error("Usa un token de observador."), { status: 403 }));
+    router.get("/policies", (_req, res) => res.json(this.policies()));
+    router.put("/policies", admin, (req, res) => res.json(this.setPolicies(req.body)));
     router.post("/register", admin, (req, res) => res.status(201).json(this.register(req.body.name)));
     router.post("/:id/rotate", admin, (req, res) => res.json(this.credentials(req.params.id, false)));
     router.post("/:id/revoke", admin, (req, res) => res.json(this.credentials(req.params.id, true)));

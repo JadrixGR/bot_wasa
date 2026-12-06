@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
-from core.session_revoker import find_close_target,request_individual_logout
+from unittest.mock import Mock,patch
+from core.session_revoker import SessionRevoker,find_close_target,request_individual_logout
 
 
 class Element:
@@ -18,6 +18,120 @@ class Element:
 
 
 class RevokerTests(unittest.TestCase):
+    def blocked_fixture(self):
+        row={"service":"ChatGPT Android App","device":"CRT-LX3","os":"android","sourceTime":"5 dic 2026 a las 11:53 p.m.",
+             "current":False,"ambiguousIdentity":True,"fingerprint":"a"*64}
+        buttons=[];groups=[]
+        for current in (True,False,False):
+            button=Element("Button","Cerrar sesión");buttons.append(button)
+            texts=[Element("Text",row[k]) for k in ("service","device","os","sourceTime")]
+            if current:texts.append(Element("Text","Sesión actual"))
+            groups.append(Element("Group",children=texts+[button]))
+        document=Element("Document",children=groups)
+        repo=Mock();repo.directory="fixture-directory";repo.events.return_value=[];repo.state.return_value={}
+        repo.accounts.return_value=[{"id":"account1","enabled":True,"deleted":False}]
+        repo.browser_state.return_value={"status":"OBSERVANDO","candidate":"fixture","capturedAt":"2026-12-06T15:00:00Z",
+                                         "rows":[{**row,"current":True,"fingerprint":"c"*64},row,{**row,"fingerprint":"b"*64}]}
+        job={"id":"job1","accountId":"account1","sessionKey":row["fingerprint"],"reason":"blocked_device","blockedDevice":"crt-lx3"}
+        permission={**job,"allowed":True,"validUntil":9999999999999}
+        client=Mock()
+        def request(method,route,data=None):
+            if route=="revocations":return {"jobs":[job]}
+            if route.endswith("/claim"):return permission
+            if route=="events":return {"accepted":[e["id"] for e in data["events"]]}
+            return {"ok":True}
+        client.request.side_effect=request
+        return document,row,buttons,repo,client,job,permission
+
+    def run_revoker(self,document,repo,client,should_continue=None):
+        with patch("core.session_revoker.Vault") as vault,patch("core.session_revoker.RenderClient",return_value=client),patch("core.session_revoker.request_individual_logout",return_value=True) as logout:
+            vault.return_value.get.return_value={"token":"fixture-only"}
+            result=SessionRevoker(repo,should_continue=should_continue).check(document,"account1")
+        return result,logout
+
+    def test_duplicate_blacklisted_model_can_select_only_a_noncurrent_matching_row(self):
+        document,row,buttons,*_=self.blocked_fixture()
+        self.assertIsNone(find_close_target(document,row),"expiry still refuses ambiguous rows")
+        self.assertIs(find_close_target(document,row,allow_matching_duplicates=True),buttons[1])
+        self.assertIsNone(find_close_target(document,{**row,"current":True},allow_matching_duplicates=True))
+        self.assertIsNone(find_close_target(document,{**row,"device":"23100RN82L"},allow_matching_duplicates=True))
+
+    def test_blacklist_job_uploads_new_evidence_then_claims_and_requests_a_fresh_read(self):
+        document,row,buttons,repo,client,job,permission=self.blocked_fixture()
+        repo.events.side_effect=[[{"id":"event1"}],[]]
+        result,logout=self.run_revoker(document,repo,client)
+        self.assertIs(result,True)
+        self.assertTrue(logout.call_args.kwargs["allow_matching_duplicates"])
+        self.assertEqual(logout.call_args.args[1]["device"],"CRT-LX3")
+        routes=[call.args[1] for call in client.request.call_args_list]
+        self.assertEqual(routes,["events","snapshots","revocations","revocations/job1/claim","revocations/job1/result"])
+        snapshot=client.request.call_args_list[1].args[2]["snapshots"][0]
+        self.assertEqual(snapshot["sessions"][1]["device"],"CRT-LX3")
+        repo.acknowledge.assert_called_once_with(["event1"])
+        self.assertEqual(client.request.call_args_list[-1].args[2],{"state":"awaiting_confirmation"})
+        repo.set_state.assert_any_call("sync_now",True)
+
+    def test_wrong_model_current_session_and_unconfirmed_claim_never_close(self):
+        changes=[("job",{"blockedDevice":"23100RN82L"}),("job",{"blockedDevice":"CRT-LX3 EXTRA"}),
+                 ("job",{"sessionKey":"c"*64}),
+                 ("permission",{"blockedDevice":"23100RN82L"}),("permission",{"reason":"membership_expired"}),
+                 ("permission",{"accountId":"another"}),("permission",{"sessionKey":"b"*64})]
+        for target,update in changes:
+            with self.subTest(target=target,update=update):
+                document,row,buttons,repo,client,job,permission=self.blocked_fixture()
+                (job if target=="job" else permission).update(update)
+                result,logout=self.run_revoker(document,repo,client)
+                self.assertIsNone(result)
+                logout.assert_not_called()
+                self.assertTrue(any(call.args[1].endswith("/result") and call.args[2]=={"state":"review"} for call in client.request.call_args_list))
+
+    def test_expiry_still_refuses_duplicates_and_invalid_ack_keeps_queue(self):
+        document,row,buttons,repo,client,job,permission=self.blocked_fixture()
+        job.pop("reason");job.pop("blockedDevice");permission.pop("reason");permission.pop("blockedDevice")
+        result,logout=self.run_revoker(document,repo,client)
+        self.assertIsNone(result);logout.assert_not_called()
+        self.assertFalse(any(call.args[1].endswith("/claim") for call in client.request.call_args_list))
+        repo.events.return_value=[{"id":"known"}]
+        client.request.reset_mock();client.request.side_effect=lambda *args:{"accepted":["unknown"]}
+        with self.assertRaises(ValueError):SessionRevoker(repo).synchronize_current_read(client,"account1",repo.browser_state.return_value)
+        repo.acknowledge.assert_not_called()
+        self.assertEqual(client.request.call_count,1)
+
+    def test_stop_disabled_account_or_worker_cancellation_during_claim_never_invoke(self):
+        for cancel in ("stop","disabled","deleted","worker"):
+            with self.subTest(cancel=cancel):
+                document,row,buttons,repo,client,job,permission=self.blocked_fixture()
+                flags={"stop":False,"worker":True}
+                repo.state.side_effect=lambda key,default=None:flags["stop"] if key=="stop" else {}
+                original_request=client.request.side_effect
+                def request(method,route,data=None):
+                    if route.endswith("/claim"):
+                        if cancel=="stop":flags["stop"]=True
+                        elif cancel=="worker":flags["worker"]=False
+                        elif cancel=="disabled":repo.accounts.return_value[0]["enabled"]=False
+                        else:repo.accounts.return_value[0]["deleted"]=True
+                    return original_request(method,route,data)
+                client.request.side_effect=request
+                result,logout=self.run_revoker(document,repo,client,should_continue=lambda aid:flags["worker"])
+                self.assertIsNone(result)
+                logout.assert_not_called()
+                self.assertFalse(any(call.args[1].endswith("/result") for call in client.request.call_args_list))
+
+    def test_stop_or_disable_between_dialog_open_and_confirmation_does_not_confirm(self):
+        for cancel in ("stop","disabled"):
+            with self.subTest(cancel=cancel):
+                document,row,target,confirm=self.fixture_dialog()
+                repo=Mock();flags={"stop":False};account={"id":"account1","enabled":True,"deleted":False}
+                repo.state.side_effect=lambda key,default=None:flags["stop"] if key=="stop" else default
+                repo.accounts.return_value=[account]
+                revoker=SessionRevoker(repo)
+                def pause(_):
+                    if cancel=="stop":flags["stop"]=True
+                    else:account["enabled"]=False
+                self.assertFalse(request_individual_logout(document,row,valid=lambda:revoker.can_act("account1"),pause=pause))
+                target.iface_invoke.Invoke.assert_called_once()
+                confirm.iface_invoke.Invoke.assert_not_called()
+
     def fixture_dialog(self,extra=""):
         row={"service":"ChatGPT Web","device":"Computer","os":"windows","sourceTime":"5 dic 2026 a las 11:53 p.m.","current":False}
         target=Element("Button","Cerrar sesión");target.iface_invoke=Mock()
