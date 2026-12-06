@@ -73,6 +73,21 @@ class LocalSecurityTests(unittest.TestCase):
         now[0]+=3600
         self.assertNotIn("value",recovery.action(payload))
 
+    def test_recovery_rejects_another_accounts_credentials_in_every_login_phase(self):
+        self.vault.save(self.account,"other@example.com","fixture-password",PUBLIC_RFC_SECRET)
+        self.repo.set_state("recovery_config_"+self.account,{"enabled":True})
+        recovery=Recovery(self.repo,self.vault,lambda:1000.0)
+        payload={"accountId":self.account,"clientId":self.client,"url":"https://auth.openai.com/log-in"}
+        for phase,steps in [("email",[]),("password",["email"]),("totp",["email","password"])]:
+            with self.subTest(phase=phase):
+                state={"attempts":[990.0],"until":1170.0,"steps":steps,"status":"RECONECTANDO"}
+                self.repo.set_state("recovery_"+self.account,state)
+                with patch("core.recovery.current_totp") as generate_code:
+                    result=recovery.action({**payload,"phase":phase})
+                self.assertEqual(result,{"status":"REQUIERE_INTERVENCION"})
+                generate_code.assert_not_called()
+                self.assertEqual(self.repo.state("recovery_"+self.account),state)
+
     def test_expiring_code_is_not_submitted(self):
         self.vault.save(self.account,"test@example.com","fixture-password",PUBLIC_RFC_SECRET)
         self.repo.set_state("recovery_config_"+self.account,{"enabled":True})

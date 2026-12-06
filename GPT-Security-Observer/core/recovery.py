@@ -47,6 +47,12 @@ class Recovery:
         credential = self.vault.get(account_id)
         if not credential:
             return {"status": "SIN_CREDENCIALES"}
+        registered_email = str(account.get("email", "")).strip().casefold()
+        credential_email = str(credential.get("email", "")).strip().casefold()
+        if not registered_email or credential_email != registered_email:
+            # Never sign this profile into a different account, including when
+            # credentials change between already completed recovery steps.
+            return {"status": "REQUIERE_INTERVENCION"}
         if phase == "password" and "email" not in state.get("steps", []):
             # A resumed official form may already identify its remembered account.
             # Only accept that prior step when the UI, registered account and
