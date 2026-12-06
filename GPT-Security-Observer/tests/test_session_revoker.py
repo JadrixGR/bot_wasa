@@ -85,6 +85,20 @@ class RevokerTests(unittest.TestCase):
                 logout.assert_not_called()
                 self.assertTrue(any(call.args[1].endswith("/result") and call.args[2]=={"state":"review"} for call in client.request.call_args_list))
 
+    def test_unrecognized_access_uses_existing_individual_close_protocol_without_duplicate_selection(self):
+        document,row,buttons,repo,client,job,permission=self.blocked_fixture()
+        document.children=document.children[:2]
+        row["ambiguousIdentity"]=False
+        repo.browser_state.return_value["rows"]=repo.browser_state.return_value["rows"][:2]
+        for item in (job,permission):
+            item["reason"]="unrecognized_access"
+            item.pop("blockedDevice")
+        result,logout=self.run_revoker(document,repo,client)
+        self.assertTrue(result)
+        self.assertFalse(logout.call_args.kwargs["allow_matching_duplicates"])
+        self.assertEqual(logout.call_args.args[1]["fingerprint"],job["sessionKey"])
+        self.assertEqual(client.request.call_args_list[-1].args[2],{"state":"awaiting_confirmation"})
+
     def test_expiry_still_refuses_duplicates_and_invalid_ack_keeps_queue(self):
         document,row,buttons,repo,client,job,permission=self.blocked_fixture()
         job.pop("reason");job.pop("blockedDevice");permission.pop("reason");permission.pop("blockedDevice")

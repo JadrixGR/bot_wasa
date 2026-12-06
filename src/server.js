@@ -22,6 +22,7 @@ const { AiService } = require("./ai-service");
 const { AuthenticatorService } = require("./authenticator-service");
 const { WhatsAppService } = require("./whatsapp-service");
 const { SecurityObserver } = require("./security-observer");
+const { ObserverTenants } = require("./observer-tenants");
 const { backupBeforeObserver } = require("./observer-backup");
 const { ReminderScheduler, fillTemplate } = require("./scheduler");
 const {
@@ -55,10 +56,11 @@ const dicloakHttp = new DicloakHttpClient();
 const stores = new Map();
 const tenants = new Map();
 backupBeforeObserver(rootDataDir, accounts);
+const observerTenants = new ObserverTenants({ listUsers: () => accounts.list(), getStore });
 const securityObserver = new SecurityObserver({
   directory: rootDataDir,
   getBot: () => tenants.get("owner")?.whatsapp,
-  getMembership: (command,memberId) => getStore(accounts.list().find(u=>u.id==="owner")).observerMembership(command,memberId),
+  getMembership: (command,memberId) => observerTenants.membership(command,memberId),
   getCatalog: () => (getStore(accounts.list().find(u => u.id === "owner")).data.authenticatorAccounts || [])
     .map(a => ({ id: a.id, alias: a.name, command: a.command, service: a.service, email: a.email }))
 });
@@ -104,8 +106,14 @@ const whatsapp = new WhatsAppService({
   mediaDir,
   ai,
   authenticator,
-  onAuthenticatorEmission: event => securityObserver.recordEmission(user.id, event),
-  reserveAuthenticatorSession: input => securityObserver.reserveSession(user.id, input),
+  onAuthenticatorEmission: event => {
+    const input = observerTenants.input(user.id, event);
+    if (input) securityObserver.recordEmission("owner", input);
+  },
+  reserveAuthenticatorSession: event => {
+    const input = observerTenants.input(user.id, event);
+    return input ? securityObserver.reserveSession("owner", input) : { allowed: true };
+  },
   releaseAuthenticatorSession: grantId => securityObserver.releaseSession(grantId)
 });
 let dicloakWhatsapp = null;
@@ -385,6 +393,10 @@ app.get("/api/authenticator", requireAuth, noStore, (_req, res) => {
     },
     generatedAt: new Date().toISOString()
   });
+});
+app.get("/api/authenticator/observer", requireAuth, noStore, (_req, res) => {
+  res.json({ accounts: observerTenants.status(user.id,
+    securityObserver.data.observers.filter(o => !o.revoked).flatMap(o => o.accounts)) });
 });
 
 app.post("/api/authenticator", requireAuth, noStore, (req, res) => {

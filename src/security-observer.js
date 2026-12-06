@@ -14,6 +14,7 @@ const RECIPIENT = "51921444991";
 const DEFAULT_BLOCKED_DEVICES = ["CRT-LX3", "23100RN82L"];
 const TECHNICAL_EVENTS = new Set(["fuente_no_disponible", "observador_sin_sesion"]);
 const TECHNICAL_DEBOUNCE_MS = 10 * 60000;
+const UNRECOGNIZED_ACCESS_GRACE_MS = 60000;
 const CORRELATION_BRIEF = {
   "ASOCIACIÓN PROBABLE; USO NO VERIFICABLE": "coincidencia probable",
   "COINCIDENCIA AMBIGUA; REQUIERE REVISIÓN": "coincidencia ambigua",
@@ -74,6 +75,9 @@ class SecurityObserver {
     this.data.policies ||= { blockedDevices: [...DEFAULT_BLOCKED_DEVICES] };
     this.data.technicalConditions ||= [];
     this.data.technicalNotifications ||= [];
+    // Older bots did not record other administrators' code deliveries. Apply
+    // automatic unknown-access closure prospectively, never to that history.
+    this.data.unrecognizedAccessSince ||= new Date(now()).toISOString();
     // Pending notices produced by older versions must not keep using the
     // client-access template for a failure to read the observer's own browser.
     const oldTechnicalNotices = this.data.notices.filter(n => n.state === "pending" && !n.technicalType &&
@@ -329,6 +333,24 @@ class SecurityObserver {
     });
     return d.grants.length !== before;
   }
+  unrecognizedAccess(id, account, session, d = this.data) {
+    if (!account.enabled || !account.command || session.current || session.ambiguous) return null;
+    // Do not act if two PCs/accounts still claim the same command.
+    if (d.observers.filter(o => !o.revoked).flatMap(o => o.accounts.filter(a => a.enabled && a.command === account.command)).length !== 1) return null;
+    const evidence = d.events.filter(e => e.observerId === id && e.accountId === account.id && e.sessionKey === session.key);
+    const floor = Math.max(Date.parse(d.trackingSince), Date.parse(account.registeredAt), Date.parse(d.unrecognizedAccessSince));
+    if (!evidence.length || evidence.some(e => e.source !== "browser" || e.simulated || e.eventType !== "sesion_nueva" ||
+      e.commandAtReceipt !== account.command || !Number.isFinite(Date.parse(e.receivedAt)) ||
+      !(Date.parse(e.occurredAt) >= floor && Date.parse(e.occurredAt) <= Date.parse(e.detectedAt)) ||
+      this.correlation(e, account, d).label !== "SIN EMISIÓN RECIENTE REGISTRADA")) return null;
+    // A send still in flight or with an uncertain result is not evidence of an
+    // unauthorized login. Reservations last 180 seconds from their creation.
+    if (d.grants.some(g => g.command === account.command && !g.emissionId && evidence.some(e =>
+      g.until > Date.parse(e.occurredAt) && g.until - 180000 < Date.parse(e.occurredAt) + 60000))) return null;
+    const notBefore = Math.max(...evidence.flatMap(e => [Date.parse(e.occurredAt) + 60000,
+      Date.parse(e.receivedAt) + UNRECOGNIZED_ACCESS_GRACE_MS]));
+    return { event: evidence[0], notBefore };
+  }
   readRequests(id) {
     const observer = this.data.observers.find(o => o.id === id && !o.revoked);
     if (!observer) return [];
@@ -339,6 +361,21 @@ class SecurityObserver {
       if (state.kind !== "awaiting_read" || !state.notBefore) continue;
       const previous = requests.get(grant.accountId);
       if (!previous || state.notBefore < previous.notBefore) requests.set(grant.accountId, { accountId: grant.accountId, notBefore: state.notBefore });
+    }
+    const requestRead = (accountId, mark, snapshot) => {
+      if (Date.parse(snapshot.refreshedAt) >= mark) return;
+      const notBefore = new Date(mark).toISOString(), previous = requests.get(accountId);
+      if (!previous || notBefore < previous.notBefore) requests.set(accountId, { accountId, notBefore });
+    };
+    for (const account of observer.accounts.filter(a => a.enabled)) {
+      const snapshot = context.snapshots.get(`${id}:${account.id}`);
+      if (!snapshot) continue;
+      for (const session of snapshot.sessions) {
+        const candidate = this.unrecognizedAccess(id, account, session);
+        if (candidate) requestRead(account.id, candidate.notBefore, snapshot);
+      }
+      for (const job of this.data.revocations.filter(j => j.observerId === id && j.accountId === account.id &&
+        j.reason === "unrecognized_access" && j.state === "executing")) requestRead(account.id, job.claimedAt + 1, snapshot);
     }
     return [...requests.values()];
   }
@@ -365,6 +402,20 @@ class SecurityObserver {
       d.notices = d.notices.filter(n => n.state !== "pending" || n.observerId !== id || n.accountId !== s.accountId || !recoveredTypes.has(n.technicalType));
       this.reconcileGrants(d, old);
       for (const job of d.revocations.filter(j=>j.observerId===id && j.accountId===s.accountId && j.state==="executing")) {
+        if (job.reason === "unrecognized_access") {
+          if (!(Date.parse(s.refreshedAt) > job.claimedAt)) continue;
+          const remaining = s.sessions.find(session => session.key === job.sessionKey);
+          if (remaining?.current || remaining?.ambiguous) { job.state = "cancelled"; continue; }
+          if (!remaining) {
+            job.state = "confirmed"; job.confirmedAt = new Date(this.now()).toISOString();
+            this.audit(d, "unrecognized_access_closed", id);
+            const account = observer.accounts.find(a => a.id === s.accountId);
+            this.notice(d, id, ["🚫 ACCESO SIN CÓDIGO REGISTRADO CERRADO", `Cuenta: ${account?.alias || "Desconocida"}`,
+              `Dispositivo: ${job.device || "no identificado"}`, `Acceso: ${noticeTime(job.occurredAt, false)}`,
+              `Cierre confirmado: ${noticeTime(this.now())}`, "WhatsApp: no identificado"].join("\n"));
+          }
+          continue;
+        }
         if (job.reason === "blocked_device") {
           if (Date.parse(s.capturedAt) <= job.claimedAt) continue;
           if (s.sessions.some(session => session.key === job.sessionKey && session.current)) { job.state = "cancelled"; continue; }
@@ -446,7 +497,8 @@ class SecurityObserver {
   }
   releaseSession(grantId) { if (grantId) this.change(d => { d.grants = d.grants.filter(g => g.id !== grantId); }); }
   revocations(id) {
-    const observer=this.data.observers.find(o=>o.id===id);
+    const observer=this.data.observers.find(o=>o.id===id && !o.revoked);
+    if (!observer) return [];
     const candidates=[];
     const blocked = new Set(this.data.policies.blockedDevices);
     for (const account of observer.accounts.filter(a=>a.enabled)) {
@@ -473,6 +525,15 @@ class SecurityObserver {
       }
       if (!account.command) continue;
       for (const session of snapshot.sessions.filter(s=>!s.current && !s.ambiguous && !blocked.has(deviceModel(s.device)))) {
+        const unrecognized = this.unrecognizedAccess(id, account, session);
+        if (unrecognized && this.now() >= unrecognized.notBefore && Date.parse(snapshot.refreshedAt) >= unrecognized.notBefore) {
+          const jobId = hash([id, account.id, "unrecognized_access", session.key, unrecognized.event.id].join(":"));
+          candidates.push({ id: jobId, observerId: id, accountId: account.id, command: account.command,
+            reason: "unrecognized_access", sessionKey: session.key, device: session.device,
+            eventId: unrecognized.event.id, occurredAt: unrecognized.event.occurredAt,
+            state: "pending", createdAt: this.now(), attempts: 0 });
+          continue;
+        }
         const event=this.data.events.find(e=>e.observerId===id && e.accountId===account.id && e.sessionKey===session.key && e.match?.memberId);
         if (!event) continue;
         const match=this.correlation(event,account);
@@ -486,10 +547,17 @@ class SecurityObserver {
       }
     }
     this.change(d=>{
-      for (const job of candidates) if (!d.revocations.some(old=>old.id===job.id)) d.revocations.push(job);
+      for (const job of candidates) {
+        const existing = d.revocations.find(old => old.id === job.id);
+        if (!existing) d.revocations.push(job);
+        else if (job.reason === "unrecognized_access" && existing.state === "cancelled") existing.state = "pending";
+      }
       for (const job of d.revocations.filter(j=>j.observerId===id && ["pending","executing"].includes(j.state))) {
         if (!candidates.some(c=>c.id===job.id)) job.state="cancelled";
-        else if (job.state==="executing" && this.now()-job.claimedAt>120000) job.state=job.attempts<2 ? "pending" : "review";
+        else if (job.state==="executing" && this.now()-job.claimedAt>120000) {
+          job.state=job.attempts<2 ? "pending" : "review";
+          if (job.state === "review" && job.reason === "unrecognized_access") this.revocationReviewNotice(d, job);
+        }
       }
       d.revocations=d.revocations.filter(j=>["pending","executing","review"].includes(j.state) || this.now()-j.createdAt<180*86400000);
     });
@@ -511,8 +579,10 @@ class SecurityObserver {
         j.ambiguous = j.ambiguous || session.ambiguous;
       }
       j.state="executing";j.attempts++;j.claimedAt=this.now();
-      this.audit(d,j.reason === "blocked_device" ? "blocked_device_close_claimed" : "session_expiry_claimed",id);
+      this.audit(d,j.reason === "blocked_device" ? "blocked_device_close_claimed" :
+        j.reason === "unrecognized_access" ? "unrecognized_access_close_claimed" : "session_expiry_claimed",id);
       permission = {allowed:true,sessionKey:j.sessionKey,accountId:j.accountId,validUntil:this.now()+10000,
+        ...(j.reason === "unrecognized_access" ? { reason: j.reason } : {}),
         ...(j.reason === "blocked_device" ? {reason:j.reason,blockedDevice:j.blockedDevice,countBefore:j.countBefore,ambiguous:j.ambiguous} : {})};
     });
     return permission || {allowed:false};
@@ -523,15 +593,17 @@ class SecurityObserver {
       const job=d.revocations.find(j=>j.id===jobId && j.observerId===id);
       if (!job) fail("Operación no encontrada.",404);
       if (state!=="awaiting_confirmation" && job.state!=="confirmed") job.state=state;
-      if (state==="review") {
-        const account = d.observers.find(observer => observer.id === id)?.accounts.find(account => account.id === job.accountId);
-        this.notice(d,id,[job.reason === "blocked_device" ? "⚠️ CIERRE DE DISPOSITIVO BLOQUEADO PENDIENTE" : "⚠️ CIERRE POR VENCIMIENTO PENDIENTE",
-          `Cuenta: ${account?.alias || "Desconocida"}`, ...(job.reason === "blocked_device" ? [`Modelo: ${job.blockedDevice}`] : []),
-          memberBrief(account && this.sessionMember(id, account, { key: job.sessionKey, ambiguous: job.ambiguous }, d)),
-          `Revisión: ${noticeTime(this.now())}`, "Cierre sin confirmar. Revisa el historial."].join("\n"));
-      }
+      if (state==="review") this.revocationReviewNotice(d, job);
     });
     return {ok:true};
+  }
+  revocationReviewNotice(d, job) {
+    const account = d.observers.find(observer => observer.id === job.observerId)?.accounts.find(account => account.id === job.accountId);
+    this.notice(d, job.observerId, [job.reason === "blocked_device" ? "⚠️ CIERRE DE DISPOSITIVO BLOQUEADO PENDIENTE" :
+      job.reason === "unrecognized_access" ? "⚠️ CIERRE DE ACCESO SIN CÓDIGO PENDIENTE" : "⚠️ CIERRE POR VENCIMIENTO PENDIENTE",
+      `Cuenta: ${account?.alias || "Desconocida"}`, ...(job.reason === "blocked_device" ? [`Modelo: ${job.blockedDevice}`] : []),
+      memberBrief(account && this.sessionMember(job.observerId, account, { key: job.sessionKey, ambiguous: job.ambiguous }, d)),
+      `Revisión: ${noticeTime(this.now())}`, "Cierre sin confirmar. Revisa el historial."].join("\n"));
   }
   recordEmission(ownerId, event) {
     if (ownerId !== "owner") return;
@@ -558,6 +630,13 @@ class SecurityObserver {
         const previousMember = stored.match?.memberId;
         stored.match = this.correlation(stored, account, d);
         stored.correlation = stored.match.label;
+        if (stored.match.candidates.length) {
+          for (const job of d.revocations.filter(j => j.observerId === stored.observerId && j.accountId === stored.accountId &&
+            j.sessionKey === stored.sessionKey && j.reason === "unrecognized_access" && ["pending", "executing"].includes(j.state))) {
+            job.state = "cancelled";
+            this.audit(d, "unrecognized_access_cancelled_by_emission", stored.observerId);
+          }
+        }
         if (previousMember && stored.match.memberId !== previousMember) {
           for (const job of d.revocations.filter(j => j.observerId === stored.observerId && j.accountId === stored.accountId &&
             j.sessionKey === stored.sessionKey && j.reason !== "blocked_device" && ["pending", "executing"].includes(j.state))) job.state = "cancelled";
@@ -606,6 +685,7 @@ class SecurityObserver {
         }
         if (d.events.length >= 20000) fail("Historial completo; exporta y administra su retención.", 507);
         const a = observer.accounts.find(item => item.id === e.accountId);
+        e.receivedAt = new Date(this.now()).toISOString();
         e.commandAtReceipt = a.command;
         e.match = this.correlation(e, a, d);
         e.correlation = e.match.label;
