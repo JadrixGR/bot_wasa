@@ -13,6 +13,15 @@ const RECIPIENT = "51921444991";
 const DEFAULT_BLOCKED_DEVICES = ["CRT-LX3", "23100RN82L"];
 const TECHNICAL_EVENTS = new Set(["fuente_no_disponible", "observador_sin_sesion"]);
 const TECHNICAL_DEBOUNCE_MS = 10 * 60000;
+const CORRELATION_BRIEF = {
+  "ASOCIACIÓN PROBABLE; USO NO VERIFICABLE": "coincidencia probable",
+  "COINCIDENCIA AMBIGUA; REQUIERE REVISIÓN": "coincidencia ambigua",
+  "SIN EMISIÓN RECIENTE REGISTRADA": "sin envío coincidente",
+  "SIN DATOS SUFICIENTES": "evidencia insuficiente",
+  "NO APLICA": "no aplica"
+};
+const memberBrief = member => member ? `Miembro probable: ${[member.memberName, member.whatsappPhone].filter(Boolean).join(" · ") || "sin nombre"}`
+  : "Miembro no identificado";
 const STATES = new Set(["VERIFICADO", "ALERTA RECIBIDA", "PENDIENTE", "SIN CONFIRMAR", "REQUIERE REVISIÓN"]);
 const SOURCES = new Set(["browser", "manual", "import"]);
 const hash = value => crypto.createHash("sha256").update(value).digest("hex");
@@ -127,9 +136,8 @@ class SecurityObserver {
       const closed = condition.type === "observador_sin_sesion";
       this.notice(d, condition.observerId, [closed ? "⚠️ SESIÓN DEL OBSERVADOR CERRADA" : "⚠️ OBSERVADOR: LECTURA INTERRUMPIDA",
         `Cuenta: ${account.alias}`,
-        closed ? "La sesión del navegador del observador necesita recuperarse para seguir leyendo la cuenta."
-          : "La PC lleva al menos 3 minutos sin poder leer la pantalla de sesiones de esta cuenta.",
-        "Este aviso no es evidencia de un nuevo acceso de un cliente ni de una solicitud de código."].join("\n"), condition.eventId);
+        closed ? "El observador debe recuperar su sesión." : "Sin lectura por al menos 3 minutos.",
+        "Aviso técnico: no indica un acceso nuevo.", "Detalle en el historial."].join("\n"), condition.eventId);
       const notice = d.notices.at(-1);
       notice.technicalType = condition.type; notice.accountId = condition.accountId;
       condition.notifiedAt = this.now();
@@ -357,15 +365,16 @@ class SecurityObserver {
             const member = account && this.sessionMember(id, account, { key: job.sessionKey, ambiguous: job.ambiguous }, d);
             this.notice(d, id, ["🚫 SESIÓN CERRADA · DISPOSITIVO BLOQUEADO", `Cuenta: ${account?.alias || "Desconocida"}`,
               `Modelo: ${job.blockedDevice}`,
-              member ? `Miembro probable: ${member.memberName || "Nombre no disponible"} · WhatsApp: ${member.whatsappPhone || "Número no disponible"}` : "Miembro no identificado",
-              "Una lectura posterior confirmó la desaparición de la sesión o la reducción de sesiones de este modelo.",
-              ...(member ? ["La asociación por horario es probable; no demuestra quién utilizó el dispositivo."] : [])].join("\n"));
+              memberBrief(member), "Cierre confirmado por una nueva lectura.", "Detalle en el historial."].join("\n"));
           }
           continue;
         }
         if (!s.sessions.some(x=>x.key===job.sessionKey)) {
           job.state="confirmed";job.confirmedAt=new Date(this.now()).toISOString();this.audit(d,"session_expiry_confirmed",id);
-          this.notice(d,id,`🛡️ SESIÓN CERRADA POR VENCIMIENTO\nCuenta: ${observer.accounts.find(a=>a.id===s.accountId)?.alias || "Desconocida"}\nÚltimo día pagado: ${job.expiryDate}\nLa lectura posterior confirmó que la sesión ya no está en la lista.`);
+          const account = observer.accounts.find(a => a.id === s.accountId);
+          const member = account && this.sessionMember(id, account, { key: job.sessionKey, ambiguous: false }, d);
+          this.notice(d,id,["🛡️ SESIÓN CERRADA POR VENCIMIENTO", `Cuenta: ${account?.alias || "Desconocida"}`,
+            memberBrief(member), `Último día pagado: ${job.expiryDate}`, "Cierre confirmado. Detalle en el historial."].join("\n"));
         }
       }
     } });
@@ -483,9 +492,12 @@ class SecurityObserver {
       const job=d.revocations.find(j=>j.id===jobId && j.observerId===id);
       if (!job) fail("Operación no encontrada.",404);
       if (state!=="awaiting_confirmation" && job.state!=="confirmed") job.state=state;
-      if (state==="review") this.notice(d,id,job.reason === "blocked_device"
-        ? `⚠️ CIERRE DE DISPOSITIVO BLOQUEADO PENDIENTE\nModelo: ${job.blockedDevice}\nEl observador no pudo confirmar el cierre. Revisa la cuenta.`
-        : "⚠️ CIERRE POR VENCIMIENTO PENDIENTE\nEl observador no pudo confirmar la sesión que debe cerrar. Revisa el registro del miembro antes de actuar.");
+      if (state==="review") {
+        const account = d.observers.find(observer => observer.id === id)?.accounts.find(account => account.id === job.accountId);
+        this.notice(d,id,[job.reason === "blocked_device" ? "⚠️ CIERRE DE DISPOSITIVO BLOQUEADO PENDIENTE" : "⚠️ CIERRE POR VENCIMIENTO PENDIENTE",
+          `Cuenta: ${account?.alias || "Desconocida"}`, ...(job.reason === "blocked_device" ? [`Modelo: ${job.blockedDevice}`] : []),
+          "Cierre sin confirmar. Revisa el historial."].join("\n"));
+      }
     });
     return {ok:true};
   }
@@ -568,17 +580,12 @@ class SecurityObserver {
         if (a.enabled && !e.simulated && e.eventType !== "referencia_inicial" && Date.parse(e.detectedAt) >= Date.parse(a.registeredAt)) {
           if (e.source === "browser" && TECHNICAL_EVENTS.has(e.eventType)) { this.technicalCondition(d, e); continue; }
           const suspicious = e.correlation === "SIN EMISIÓN RECIENTE REGISTRADA";
+          const member = e.match.memberId && e.match.candidates.find(candidate => candidate.memberId === e.match.memberId || candidate.whatsappPhone === e.match.memberId);
           this.notice(d, id, [suspicious ? "⚠️ ACCESO SOSPECHOSO · REVISAR" : "🛡️ EVENTO DE SEGURIDAD",
-            `Cuenta: ${e.alias}`, `Servicio: ${e.service}`, `Evento: ${e.eventType === "sesion_nueva" ? "Nueva sesión observada" : e.eventType}`,
-            `Fecha de origen: ${e.sourceTime || e.occurredAt || "Desconocida"}`,
-            `Detectado: ${new Date(e.detectedAt).toLocaleString("es-PE", { timeZone: "America/Lima" })} (Lima)`,
-            `Dispositivo: ${e.device || "Desconocido"}`, `Sistema: ${e.os || "Desconocido"}`,
-            `Navegador: ${e.browser || "Desconocido"}`, `Ubicación aproximada: ${e.location || "Desconocida"}`,
-            `Fuente: ${e.source === "browser" ? "Pantalla de sesiones activas" : e.source}`,
-            `Estado: ${e.state}`, `Código del bot: ${e.correlation}`,
-            ...(e.match.memberId ? [`Solicitante probable: ${e.match.candidates[0].memberName} · ${e.match.candidates[0].whatsappPhone || "Número no disponible"}`,
-              `Envío registrado: ${e.match.candidates[0].sentAt} (UTC)`, `Código vigente hasta: ${e.match.candidates[0].expiresAt} (UTC)`] : []),
-            "La coincidencia de horarios no demuestra qué código se utilizó."
+            `Cuenta: ${e.alias} · ${e.eventType === "sesion_nueva" ? "Nueva sesión observada" : e.eventType === "sesion_observador" ? "Sesión del observador" : e.eventType}`,
+            `Dispositivo: ${[e.device, e.os].filter(Boolean).join(" · ") || "no identificado"}`,
+            memberBrief(member), `Código del bot: ${CORRELATION_BRIEF[e.correlation] || "requiere revisión"}`,
+            "Detalle en el historial."
           ].join("\n"), e.id);
         }
       }
@@ -601,7 +608,7 @@ class SecurityObserver {
       const offline = this.data.observers.filter(o => !o.revoked && o.state === "CONECTADO" && this.now() - Date.parse(o.lastSeen) > 180000);
       if (offline.length) this.change(d => { for (const item of offline) {
         d.observers.find(o => o.id === item.id).state = "SIN CONEXIÓN";
-        this.notice(d, item.id, "⚠️ OBSERVADOR SIN CONEXIÓN\nRender no recibe señales de la PC. El estado de las cuentas está sin confirmar.");
+        this.notice(d, item.id, "⚠️ OBSERVADOR SIN CONEXIÓN\nNo llegan señales de la PC.\nEstado de las cuentas sin confirmar.");
       } });
       const notice = this.data.notices.find(n => n.state === "pending" && this.data.observers.some(o => o.id === n.observerId && !o.revoked && o.notifications));
       if (!notice) return;
@@ -650,7 +657,7 @@ class SecurityObserver {
       this.change(d=>{
         const observer=d.observers.find(o=>o.id===req.observer.id);
         if (!observer.notifications) fail("Activa las notificaciones primero.");
-        this.notice(d,observer.id,"🛡️ PRUEBA DE CONEXIÓN\nGPT Security Observer está vinculado a tu bot. Este mensaje comprueba las alertas; no informa de un acceso sospechoso.");
+        this.notice(d,observer.id,"🛡️ PRUEBA DE CONEXIÓN\nObservador vinculado al bot.\nEste es un mensaje de prueba.");
         const notice=d.notices[d.notices.length-1];notice.test=true;result={id:notice.id,state:notice.state};
       });
       res.json(result);

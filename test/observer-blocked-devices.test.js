@@ -108,9 +108,10 @@ test("la confirmación del bloqueo informa el WhatsApp probable sin afirmar una 
   state.advance(); state.snapshot([]);
   const message = hub.data.notices.at(-1).message;
   assert.match(message, /Miembro probable: Cliente de prueba/);
-  assert.match(message, /WhatsApp: 51911111111/);
+  assert.match(message, /51911111111/);
   assert.match(message, /Modelo: 23100RN82L/);
-  assert.match(message, /no demuestra/);
+  assert.ok(message.split("\n").length <= 6);
+  assert.doesNotMatch(message, /identidad verificada|Cliente de prueba utilizó/);
 });
 
 test("una emisión tardía ambigua no cancela el bloqueo pero elimina la atribución del aviso", t => {

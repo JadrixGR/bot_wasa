@@ -34,7 +34,8 @@ test("una lectura interrumpida espera 180 segundos y no repite el aviso aunque r
   const message = hub.data.notices[0].message;
   assert.match(message, /OBSERVADOR: LECTURA INTERRUMPIDA/);
   assert.match(message, /al menos 3 minutos/);
-  assert.match(message, /no es evidencia de un nuevo acceso de un cliente ni de una solicitud de código/);
+  assert.match(message, /Aviso técnico: no indica un acceso nuevo/);
+  assert.ok(message.split("\n").length <= 6);
   assert.doesNotMatch(message, /Desconocid|NO APLICA|Código del bot|coincidencia de horarios/i);
   state.advance(15 * 60000); state.event("failure03"); await hub.tick();
   assert.equal(hub.data.notices.length, 1, "el mismo episodio no genera avisos periódicos");
@@ -74,7 +75,7 @@ test("el cierre del navegador del observador tiene mensaje técnico propio y no 
   state.advance(); state.event("failure01");
   assert.equal(hub.data.notices.length, 1, "la sesión cerrada absorbe fallos de lectura derivados del mismo episodio");
   assert.match(hub.data.notices[0].message, /SESIÓN DEL OBSERVADOR CERRADA/);
-  assert.match(hub.data.notices[0].message, /no es evidencia de un nuevo acceso/);
+  assert.match(hub.data.notices[0].message, /no indica un acceso nuevo/);
   assert.doesNotMatch(hub.data.notices[0].message, /ACCESO SOSPECHOSO|Desconocid|Código del bot/);
   state.event("login001", "sesion_nueva");
   assert.equal(hub.data.notices.length, 2);
