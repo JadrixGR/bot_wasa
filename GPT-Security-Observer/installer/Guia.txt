@@ -1,5 +1,5 @@
 GPT SECURITY OBSERVER — INSTALACIÓN EN LA PC DE USO CONTINUO
-Versión del instalador: 1.0.5
+Versión del instalador: 1.0.6
 
 QUÉ NECESITAS
 Windows de 64 bits (Windows 10 u 11), Google Chrome instalado, conexión a Internet
@@ -8,7 +8,7 @@ no necesitas Python, pip ni una extensión de Chrome.
 
 INSTALAR
 1. Copia el instalador a la nueva PC. Si recibiste un ZIP, extráelo primero.
-2. Abre GPT-Security-Observer-Instalador-1.0.5.exe y pulsa Instalar.
+2. Abre GPT-Security-Observer-Instalador-1.0.6.exe y pulsa Instalar.
 3. Se instalará en:
    %LOCALAPPDATA%\Programs\GPT Security Observer
    Encontrarás un acceso directo en el escritorio y en el menú Inicio.
@@ -20,7 +20,7 @@ INSTALAR
    La contraseña del panel se usa para vincular; solo se conserva un token cifrado.
 
 PREPARAR LAS CUENTAS
-La versión 1.0.5 reconoce las fechas de sesiones en español e inglés y los
+Desde la versión 1.0.5 se reconocen las fechas de sesiones en español e inglés y los
 títulos combinados de aplicaciones que aparecen en una misma sesión.
 
 1. En Cuentas registradas, agrega el alias, el correo y el comando exacto del bot
@@ -31,12 +31,14 @@ títulos combinados de aplicaciones que aparecen en una misma sesión.
 3. En Configuración, comprueba “Zona horaria de esta PC / Chrome”. Debe coincidir
    con la hora del navegador. Para una PC en Perú: America/Lima.
 
-IMPORTANTE: RELEVO DE LA PC ACTUAL
-El traslado a la PC de uso continuo TODAVÍA ESTÁ PENDIENTE. La PC usada para
-las pruebas todavía puede estar observando /gpt1.
-NO inicies el observador de la nueva PC ni habilites esa misma cuenta hasta hacer
-el relevo. Tener dos observadores habilitados con el mismo comando bloquea las
-solicitudes de códigos porque el bot no puede elegir una fuente única.
+IMPORTANTE: INSTALACIÓN EN OTRA PC
+Si esta PC ya está configurada y solo estás actualizando, conserva su vinculación
+y sus cuentas. No la vuelvas a registrar en Render.
+Si estás trasladando el programa a otra PC, comprueba primero si la anterior
+todavía observa las mismas cuentas. NO habilites esas cuentas en la nueva PC
+hasta coordinar el relevo. Tener dos observadores habilitados con el mismo
+comando bloquea las solicitudes de códigos porque el bot no puede elegir una
+fuente única.
 
 Cuando la nueva PC esté instalada y vinculada, avisa para coordinar el traslado.
 Primero se deshabilita la cuenta en el observador anterior y se confirma su
@@ -44,8 +46,8 @@ sincronización; después se detiene ese observador y se desactiva su inicio con
 Windows. En la nueva PC se habilita la cuenta y se pulsa Iniciar observador.
 Espera el estado OBSERVANDO y comprueba la sincronización con Render.
 
-No cierres todavía todas las sesiones de los clientes. Si vas a reiniciar el
-registro de accesos, hazlo después de comprobar la nueva PC y las alertas.
+Una actualización no requiere cerrar las sesiones de los clientes. Si vas a
+reiniciar el registro de accesos, hazlo después de comprobar la PC y las alertas.
 Las asociaciones entre miembros y sesiones de una PC no se transfieren
 automáticamente a otra; las sesiones anteriores pueden requerir un registro nuevo.
 
@@ -60,6 +62,9 @@ FUNCIONAMIENTO TODO EL DÍA
   bloqueado: no confundas apagar la pantalla con cerrar o bloquear la sesión.
 - El observador utiliza sus propios perfiles de Chrome. Si el sitio solicita una
   verificación adicional, se necesita intervención en ese perfil.
+- La versión 1.0.6 reconoce el aviso oficial de sesión vencida en Configuración.
+  Si la recuperación local está habilitada, abre su botón de inicio de sesión
+  y continúa por el acceso oficial, manteniendo los bloqueos de recuperación.
 - Las alertas del bot configurado salen del +51 918 511 721 al +51 921 444 991.
 
 MIEMBROS Y DISPOSITIVOS

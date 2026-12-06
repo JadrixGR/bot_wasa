@@ -61,6 +61,61 @@ def document_identity(document):
         return None
 
 
+def expired_session_login_target(document):
+    """Recognize only the official expired-session dialog on known settings pages."""
+    try:
+        url = urlsplit(page_url(document))
+        if url.scheme != "https" or url.netloc != "chatgpt.com" or url.path not in {
+            "/settings/general-settings", "/settings/security"
+        }:
+            return None
+        identity = document_identity(document)
+        if not identity:
+            return None
+        texts = document.descendants(control_type="Text")
+        content = "\n".join(node.window_text() for node in texts)
+        if re.search(r"Verifique que es un ser humano|Verify you are human|Un momento|Just a moment", content + document.window_text(), re.I):
+            return None
+        title = r"Your session has expired|Tu sesi[oó]n (?:ha expirado|ha caducado)"
+        instruction = r"Please log in again to continue\.?|(?:Por favor,? )?[Vv]uelve a iniciar sesi[oó]n para continuar\.?"
+        headings = [node for node in texts if re.fullmatch(title, node.window_text().strip(), re.I)]
+        if len(headings) != 1:
+            return None
+        # Follow the heading's own ancestry, and prove it stays inside this
+        # document before considering any button. Dialogs may be Groups or Panes.
+        ancestors, parent = [], headings[0].parent()
+        for _ in range(12):
+            if document_identity(parent) == identity:
+                break
+            if parent.element_info.control_type == "Document":
+                return None
+            ancestors.append(parent)
+            parent = parent.parent()
+        else:
+            return None
+        for scope in ancestors:
+            scoped_texts = [node.window_text().strip() for node in scope.descendants(control_type="Text")]
+            if not any(re.fullmatch(instruction, text, re.I) for text in scoped_texts):
+                continue
+            if any(text and not re.fullmatch(f"{title}|{instruction}|Log in|Iniciar sesi[oó]n|!", text, re.I)
+                   for text in scoped_texts):
+                return None
+            buttons = scope.descendants(control_type="Button")
+            if not buttons:
+                continue
+            if len(buttons) == 1 and not scope.descendants(control_type="Edit"):
+                button = buttons[0]
+                if button.is_enabled() and re.fullmatch(r"Log in|Iniciar sesi[oó]n", (button.element_info.name or "").strip(), re.I):
+                    return button
+            # Stop once the dialog includes an action, or unrelated page text.
+            # Never climb past it to a different page-level login button.
+            return None
+    except Exception:
+        # A changing accessibility tree is not permission to act on stale UI.
+        return None
+    return None
+
+
 def safe_startup_error(error):
     """Describe an initialization failure without exception text or local secrets."""
     kind = re.sub(r"[^A-Za-z0-9_]", "", type(error).__name__)[:32] or "Error"
@@ -173,6 +228,7 @@ class NativeBrowsers:
         self.provider=BrowserProvider(repo)
         self.recovery=Recovery(repo)
         self.revoker=SessionRevoker(repo,should_continue=self.worker_active)
+        self.expired_login_attempts={}
 
     def worker_active(self,account_id):
         worker=self.workers.get(account_id)
@@ -293,6 +349,12 @@ class NativeBrowsers:
                     self.repo.set_state("browser_visible_"+aid,True)
                     self.diagnostic(aid,"Verificación del sitio pendiente; requiere intervención")
                     self.unavailable(aid,client_id,"unavailable");stop.wait(10);continue
+                # Expiration can leave a modal over either settings route,
+                # including the sessions list. Handle it before parsing/reload.
+                if self.resume_expired_session(doc,url,aid):
+                    self.unavailable(aid,client_id,"signed_out")
+                    last_poll=0
+                    stop.wait(3);continue
                 if is_sessions:
                     requested_action=requested_read.before_read(window,doc,{owned.handle for owned in matches})
                     if requested_action in {"reload","wait"}:
@@ -367,6 +429,33 @@ class NativeBrowsers:
 
     def unavailable(self,aid,client_id,reason):
         self.provider.ingest({"accountId":aid,"clientId":client_id,"url":SESSION_URL,"error":reason})
+
+    def resume_expired_session(self,doc,url,aid):
+        target=expired_session_login_target(doc)
+        if target is None:return False
+        if not self.revoker.can_act(aid):return True
+        if not self.repo.state("recovery_config_"+aid,{}).get("enabled") or self.repo.state("recovery_"+aid,{}).get("blocked"):
+            self.diagnostic(aid,"Sesión vencida; la recuperación local requiere revisión")
+            return True
+        now=time.monotonic()
+        previous=self.expired_login_attempts.get(aid)
+        if previous is not None and now-previous<30:return True
+        identity=document_identity(doc)
+        target_identity=document_identity(target)
+        if not identity or not target_identity:return True
+        # Revalidate the URL, tree, account state and exact modal target directly
+        # before navigating. No credentials are read or sent at this step.
+        latest=expired_session_login_target(doc)
+        if (latest is None or document_identity(doc)!=identity or document_identity(latest)!=target_identity
+            or page_url(doc)!=url.geturl() or not self.revoker.can_act(aid)):
+            return True
+        self.expired_login_attempts[aid]=now
+        try:
+            latest.iface_invoke.Invoke()
+            self.diagnostic(aid,"Sesión vencida; abriendo el inicio de sesión oficial")
+        except Exception:
+            self.diagnostic(aid,"No se pudo abrir el acceso; se reintentará")
+        return True
 
     def login_step(self,doc,url,content,aid,client_id):
         if url.scheme!="https" or not (url.netloc=="auth.openai.com" or url.netloc=="chatgpt.com" and url.path=="/auth/login"):
