@@ -12,8 +12,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("GPT Security Observer Installer")]
 [assembly: AssemblyProduct("GPT Security Observer")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.5.0")]
+[assembly: AssemblyFileVersion("1.0.5.0")]
 
 namespace GptSecurityObserverInstaller
 {
@@ -27,12 +27,29 @@ namespace GptSecurityObserverInstaller
     internal static class Package
     {
         internal const string Product = "GPT Security Observer";
-        internal const string Version = "1.0.1";
+        internal const string Version = "1.0.5";
         internal static readonly string[] FileNames = { "Administrador.exe", "Observador.exe", "Guia.txt" };
 
         internal static string InstallDirectory
         {
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", Product); }
+        }
+
+        internal static string DataDirectory
+        {
+            get
+            {
+                string custom = Environment.GetEnvironmentVariable("GSO_DATA_DIR");
+                return String.IsNullOrEmpty(custom)
+                    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Product)
+                    : Path.GetFullPath(Path.Combine(InstallDirectory, custom));
+            }
+        }
+
+        internal static string AdministratorArguments(string dataDirectory)
+        {
+            // Check presence only: the installer must never read or decrypt credentials.
+            return File.Exists(Path.Combine(dataDirectory, "render.dpapi")) ? String.Empty : "--connect";
         }
 
         internal static List<Payload> ReadManifest()
@@ -247,7 +264,7 @@ namespace GptSecurityObserverInstaller
             Font = new Font("Segoe UI", 10);
             var title = new Label { Text = Package.Product, Font = new Font("Segoe UI", 22, FontStyle.Bold), AutoSize = false, Location = new Point(30, 25), Size = new Size(590, 50) };
             var subtitle = new Label { Text = "Administrador y observador para Windows de 64 bits", Location = new Point(32, 80), Size = new Size(590, 30), ForeColor = Color.FromArgb(168, 181, 212) };
-            var details = new Label { Text = "• Incluye los programas: no necesitas instalar Python.\r\n• Necesita Google Chrome y una sesión de Windows abierta.\r\n• Conserva los datos existentes y no cierra sesiones de clientes.\r\n• La conexión con Render y las cuentas se configuran al terminar.", Location = new Point(32, 124), Size = new Size(590, 106) };
+            var details = new Label { Text = "• Incluye los programas: no necesitas instalar Python.\r\n• Necesita Google Chrome y una sesión de Windows abierta.\r\n• Conserva los datos existentes y no cierra sesiones de clientes.\r\n• Si esta PC ya está vinculada, abre directamente su panel.", Location = new Point(32, 124), Size = new Size(590, 106) };
             var path = new TextBox { Text = Package.InstallDirectory, ReadOnly = true, Location = new Point(32, 242), Size = new Size(586, 28), BackColor = Color.FromArgb(24, 32, 53), ForeColor = ForeColor, BorderStyle = BorderStyle.FixedSingle };
             status = new Label { Text = "El instalador no activa todavía el monitoreo ni el inicio automático.", Location = new Point(32, 287), Size = new Size(586, 49), ForeColor = Color.FromArgb(168, 181, 212) };
             progress = new ProgressBar { Location = new Point(32, 347), Size = new Size(586, 6), Visible = false, Style = ProgressBarStyle.Marquee };
@@ -285,11 +302,14 @@ namespace GptSecurityObserverInstaller
                 }
                 string directory = (string)e.Result;
                 string warning = Package.CreateShortcuts(directory);
-                status.Text = "Instalación completada. Sigue Guia.txt para configurar esta PC y hacer el relevo del observador.";
+                string administratorArguments = Package.AdministratorArguments(Package.DataDirectory);
+                status.Text = administratorArguments.Length == 0
+                    ? "Actualización completada. Se conserva la vinculación existente; se abrirá el panel principal."
+                    : "Instalación completada. Sigue Guia.txt para configurar esta PC y hacer el relevo del observador.";
                 close.Text = "Finalizar";
                 install.Visible = false;
                 if (warning != null) MessageBox.Show(this, warning, "Instalación completada", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                try { Process.Start(new ProcessStartInfo(Path.Combine(directory, "Administrador.exe"), "--connect") { WorkingDirectory = directory, UseShellExecute = false }); }
+                try { Process.Start(new ProcessStartInfo(Path.Combine(directory, "Administrador.exe"), administratorArguments) { WorkingDirectory = directory, UseShellExecute = false }); }
                 catch { MessageBox.Show(this, "Abre GPT Security Observer desde el escritorio para continuar.", "Configuración pendiente", MessageBoxButtons.OK, MessageBoxIcon.Information); }
             };
             worker.RunWorkerAsync();

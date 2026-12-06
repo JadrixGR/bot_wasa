@@ -61,6 +61,25 @@ def document_identity(document):
         return None
 
 
+def safe_startup_error(error):
+    """Describe an initialization failure without exception text or local secrets."""
+    kind = re.sub(r"[^A-Za-z0-9_]", "", type(error).__name__)[:32] or "Error"
+    if isinstance(error, ImportError):
+        module = getattr(error, "name", None)
+        if isinstance(module, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,119}", module):
+            # Bound each component as well as the whole name. Generated COM
+            # module names can be long; no arbitrary exception message is logged.
+            module = ".".join(part[:28] for part in module.split(".")[:5])[:48]
+            return f"{kind}: no se pudo importar {module}"
+        return f"{kind}: fallo de importación"
+    code = getattr(error, "winerror", None)
+    if not isinstance(code, int):
+        code = getattr(error, "hresult", None)
+    if isinstance(code, int) and -(2 ** 31) <= code < 2 ** 32:
+        return f"{kind}: código Windows {code & 0xffffffff:#010x}"
+    return kind
+
+
 class RequestedSessionRead:
     """One bounded reload per request, then fresh, stable UI evidence only."""
     def __init__(self, repo, account_id, can_act, now=time.time):
@@ -175,29 +194,42 @@ class NativeBrowsers:
         for thread,stop in self.workers.values():thread.join(timeout=5)
 
     def account_loop(self,account,stop):
-        import pythoncom
-        import psutil
-        pythoncom.CoInitialize()
-        # Import UI Automation after initializing this worker's COM apartment.
-        from pywinauto import Desktop
-        aid=str(uuid.UUID(account["id"]))
-        profile=self.repo.directory/"profiles"/aid/"normal-chrome"
-        profile.mkdir(parents=True,exist_ok=True)
-        lock=InstanceLock(profile/"observer-profile.lock")
-        process=None
-        window=None
-        presentation=WindowBackground()
-        if not lock.acquire():pythoncom.CoUninitialize();return
-        state=self.repo.browser_state(aid)
-        client_id=state.get("clientId") or str(uuid.uuid4())
-        self.repo.set_browser_state(aid,{**state,"clientId":client_id,"status":"ABRIENDO NAVEGADOR"})
-        last_poll=0
-        requested_read=RequestedSessionRead(self.repo,aid,lambda:self.revoker.can_act(aid))
-        refreshed_at=state.get("refreshedAt") or state.get("capturedAt") or "1970-01-01T00:00:00Z"
-        launch_time=0
-        last_navigation=0
-        incomplete_since=0
+        aid=str(account["id"])
+        pythoncom=None
+        com_initialized=False
+        lock=None
+        stage="importar pythoncom"
         try:
+            import pythoncom
+            stage="importar psutil"
+            import psutil
+            stage="inicializar COM"
+            pythoncom.CoInitialize()
+            com_initialized=True
+            # Import UI Automation after initializing this worker's COM apartment.
+            stage="importar pywinauto"
+            from pywinauto import Desktop
+            stage="preparar el perfil"
+            aid=str(uuid.UUID(account["id"]))
+            profile=self.repo.directory/"profiles"/aid/"normal-chrome"
+            profile.mkdir(parents=True,exist_ok=True)
+            lock=InstanceLock(profile/"observer-profile.lock")
+            process=None
+            window=None
+            presentation=WindowBackground()
+            if not lock.acquire():
+                self.diagnostic(aid,"El perfil ya está en uso por otro proceso del observador; se esperará a que quede disponible")
+                return
+            state=self.repo.browser_state(aid)
+            client_id=state.get("clientId") or str(uuid.uuid4())
+            self.repo.set_browser_state(aid,{**state,"clientId":client_id,"status":"ABRIENDO NAVEGADOR"})
+            last_poll=0
+            requested_read=RequestedSessionRead(self.repo,aid,lambda:self.revoker.can_act(aid))
+            refreshed_at=state.get("refreshedAt") or state.get("capturedAt") or "1970-01-01T00:00:00Z"
+            launch_time=0
+            last_navigation=0
+            incomplete_since=0
+            stage="leer el perfil"
             while not stop.is_set() and not self.repo.state("stop",False):
                 browser_pid=None
                 for candidate in psutil.process_iter(["pid","name"]):
@@ -312,16 +344,24 @@ class NativeBrowsers:
                     else:self.diagnostic(aid,"Esperando la pantalla de sesiones activas")
                     self.unavailable(aid,client_id,"unavailable")
                 stop.wait(3)
-        except Exception:
-            self.diagnostic(aid,"No se pudo leer el perfil; se reintentará")
-            self.repo.log("La lectura de Chrome requiere revisión; no se modificaron sesiones de clientes")
+        except Exception as error:
+            detail=safe_startup_error(error)
+            self.diagnostic(aid,f"Error al {stage}: {detail}. Se reintentará.")
+            state=self.repo.browser_state(aid)
+            self.repo.set_browser_state(aid,{**state,"status":"SIN CONFIRMAR","candidate":None})
+            self.repo.log(f"Perfil: {stage}; {detail}")
             stop.wait(30)
         finally:
             # Close only windows belonging to this exact dedicated profile.
             for owned_window in locals().get("matches",[]):
                 try:owned_window.close()
                 except Exception:pass
-            lock.close();pythoncom.CoUninitialize()
+            if lock is not None:
+                try:lock.close()
+                except Exception:pass
+            if com_initialized:
+                try:pythoncom.CoUninitialize()
+                except Exception:pass
 
     def diagnostic(self,aid,message):self.repo.set_state("browser_diagnostic_"+aid,message)
 

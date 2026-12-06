@@ -8,23 +8,15 @@ from urllib.parse import urlsplit, parse_qs
 from zoneinfo import ZoneInfo
 from .repository import utc_now, utc
 from .security import clean
-
-MONTHS = {"ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
-          "jul": 7, "ago": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dic": 12,
-          "jan": 1, "apr": 4, "aug": 8, "dec": 12}
+from .session_parser import session_datetime
 
 
 def source_date(value, zone):
-    match = re.fullmatch(r"(\d{1,2})\s+(?:de\s+)?(\w+)\.?\s+(?:de\s+)?(\d{4}),?\s+(?:a las\s+)?(\d{1,2}):(\d{2})(?:\s*([ap])\.?\s*m\.?)?", value.strip(), re.I)
-    if not match:
+    visible_date = session_datetime(value)
+    if visible_date is None:
         return None
     try:
-        day, month, year, hour, minute, period = match.groups()
-        hour=int(hour)
-        if period:
-            if not 1<=hour<=12:return None
-            hour=hour%12+(12 if period.lower()=="p" else 0)
-        dt = datetime(int(year), MONTHS[month.lower()], int(day), hour, int(minute), tzinfo=ZoneInfo(zone))
+        dt = visible_date.replace(tzinfo=ZoneInfo(zone))
         return utc(dt.isoformat())
     except (ValueError, KeyError):
         return None

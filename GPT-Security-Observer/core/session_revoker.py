@@ -3,6 +3,7 @@ import re
 import time
 from .render_client import RenderClient
 from .security import Vault
+from .session_parser import SERVICE_TITLE
 
 
 def normalized(value):return " ".join(value.split()).casefold()
@@ -13,7 +14,7 @@ def find_close_target(document,row,allow_matching_duplicates=False):
     required={normalized(row[key]) for key in ("service","device","os","sourceTime")}
     matches=[]
     nodes=document.descendants()
-    starts=[i for i,node in enumerate(nodes) if node.element_info.control_type=="Text" and re.fullmatch(r"ChatGPT (?:Web|Android App|iOS App|Desktop|macOS|Windows)",(node.element_info.name or "").strip())]
+    starts=[i for i,node in enumerate(nodes) if node.element_info.control_type=="Text" and SERVICE_TITLE.fullmatch((node.element_info.name or "").strip())]
     # Chrome can flatten presentational row containers. Accessibility order still
     # groups each title, its metadata and its button before the next session title.
     for index,start in enumerate(starts):

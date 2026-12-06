@@ -4,11 +4,13 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.1.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.5.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
 5. Consulta **Monitor de seguridad**. `OBSERVANDO` exige una lectura estable de la pantalla; abrir el navegador no demuestra que la cuenta esté conectada.
+
+La distribución incluye desde 1.0.3 la biblioteca Microsoft MFC que utiliza `win32ui`, con las dependencias de este build dentro del observador. Su origen oficial, firma y arquitectura se verifican al preparar el paquete. La PC de destino no necesita descargar DLL por separado. Desde 1.0.4, el instalador abre el panel principal cuando ya existe la vinculación local con Render; solo abre la pantalla de vinculación si falta el archivo local `render.dpapi`, sin leer ni descifrar su contenido. La versión 1.0.5 reconoce fechas de sesiones en español e inglés y títulos combinados de aplicaciones en una misma sesión.
 
 El programa utiliza Google Chrome y la accesibilidad de Windows, sin extensión ni conexión de depuración. Requiere una sesión de escritorio abierta. El modo de segundo plano está activado por defecto: conserva la lectura sin ocupar la pantalla ni tomar el foco. En **Cuentas registradas**, **Ver navegador** permite intervenir y **Segundo plano** vuelve a ocultar ese perfil. El funcionamiento con Windows bloqueado aún debe verificarse en la PC de destino; una lectura no disponible se indica como tal. No debe suspenderse, apagarse ni perder Internet. Cerrar únicamente el administrador no detiene el observador. **Detener observador** cierra sus navegadores conservando los perfiles.
 

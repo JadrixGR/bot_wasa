@@ -1,8 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
+from pathlib import Path
+import runpy
 
 datas = []
 binaries = []
+runtime = runpy.run_path(str(Path(SPECPATH) / 'scripts' / 'collect_mfc_runtime.py'))
+binaries += runtime['collect_mfc_runtime']()
 hiddenimports = []
 tmp_ret = collect_all('pywinauto')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
