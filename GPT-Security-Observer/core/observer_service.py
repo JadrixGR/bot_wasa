@@ -32,7 +32,8 @@ class ObserverService:
     def synchronize(self):
         config = self.repo.config()
         client = self.client_factory(config, self.vault.get("render"))
-        accounts = [{k: a[k] for k in ["id", "alias", "service", "command", "enabled"]} for a in self.repo.accounts(True)]
+        accounts = [{**{k: a[k] for k in ["id", "alias", "service", "command"]},
+                     "enabled": bool(a["enabled"]) and not bool(a["deleted"])} for a in self.repo.accounts(True)]
         client.request("PUT", "accounts", {"accounts": accounts})
         client.request("PATCH", "preferences", {"notifications": bool(config["notifications"])})
         client.request("POST", "heartbeat", {"running": True})
