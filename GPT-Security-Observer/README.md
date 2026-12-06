@@ -36,7 +36,7 @@ En el panel del bot, **Autenticador → Accesos → Editar**, configura **Sesion
 
 Una sesión nueva asociada de forma única por horario ocupa el cupo del solicitante probable. Una lectura estable posterior que ya no incluya esa sesión libera el cupo. Mientras se comprueba el último código enviado, se reserva temporalmente un cupo para impedir solicitudes simultáneas. Las coincidencias ambiguas requieren revisión; no se atribuyen automáticamente a una persona.
 
-Si la cuenta está monitorizada pero no hay una lectura fiable de los últimos cinco minutos, el bot pide esperar o contactar al administrador. Esto evita afirmar que todos salieron cuando se perdió la fuente. Desactivar el monitoreo de esa cuenta suspende este control. Los envíos manuales del propietario quedan como intervención administrativa.
+Si la cuenta está monitorizada pero no hay una lectura fiable de los últimos cinco minutos, el bot pide esperar o contactar al administrador. Esto evita afirmar que todos salieron cuando se perdió la fuente. Desactivar el monitoreo de esa cuenta suspende este control. Cada miembro corresponde a su WhatsApp dentro de la cuenta: los códigos que solicita el cliente y los que el propietario envía mediante el comando del bot usan el mismo registro y el mismo límite. Un envío del propietario crea el acceso si aún no existe, con un dispositivo por defecto, y conserva un límite de dos o más que ya se haya autorizado.
 
 ## Vencimientos y cierre individual
 

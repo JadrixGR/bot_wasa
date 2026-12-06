@@ -24,6 +24,8 @@ const {
   parseWhatsAppWebVersion
 } = require("../src/whatsapp-service");
 const { createInitialData } = require("../src/defaults");
+const { JsonStore } = require("../src/store");
+const { SecurityObserver } = require("../src/security-observer");
 const { createVersionResolver } = require("../src/whatsapp-version");
 const testVersionResolver = createVersionResolver({ fetchRegistryVersion: async () => null });
 
@@ -88,7 +90,9 @@ function makeStore() {
       greetingMessages: ["Catálogo", "Planes", "Ayuda"],
       fallbackReply: "No tengo ese dato."
     }),
-    getMedia: () => null
+    getMedia: () => null,
+    findAuthenticatorAccess: JsonStore.prototype.findAuthenticatorAccess,
+    createAuthenticatorAccess: JsonStore.prototype.createAuthenticatorAccess
   };
 }
 
@@ -1753,6 +1757,97 @@ test("el observador bloquea el código antes de generarlo cuando ya existe una s
   assert.equal(generated,0);assert.equal(socket.calls.sent.length,1);assert.match(socket.calls.sent[0].content.text,/Ya tienes un dispositivo/);
 });
 
+test("propietario y cliente comparten el cupo del mismo WhatsApp, incluido LID y ampliación a dos", async t => {
+  const directory = path.join(testRuntimeDir, "shared-owner-client-limit");
+  const store = new JsonStore(directory);
+  const account = { id: "auth-gpt01", name: "GPT01", service: "ChatGPT Plus", command: "/gpt01" };
+  store.data.authenticatorAccounts = [account];
+  const originalClients = structuredClone(store.data.clients);
+  const originalFinance = structuredClone(store.data.finance);
+  const fake = makeFakeBaileys({ registered: true, lidPhone: "51911111111@s.whatsapp.net" });
+  const hub = new SecurityObserver({ directory: path.join(directory, "observer"), getBot: () => null });
+  const { observerId } = hub.register("PC de prueba");
+  hub.setAccounts(observerId, [{ id: "observed01", alias: "GPT01", command: "/gpt01" }]);
+  hub.setSnapshots(observerId, [{ accountId: "observed01", capturedAt: new Date().toISOString(),
+    sessions: [{ key: "a".repeat(64), current: true }] }]);
+  let generated = 0;
+  const reservations = [], emissions = [];
+  const service = makeService(fake, { store, authenticator: {
+    findAccountByCommand: () => account,
+    getFreshCodeByCommand: async () => {
+      generated++;
+      return { ...account, code: "481205", secondsRemaining: 26, waitedMilliseconds: 0,
+        expiresAt: new Date(Date.now() + 26000).toISOString() };
+    }
+  }, reserveAuthenticatorSession: input => { reservations.push(input); return hub.reserveSession("owner", input); },
+  releaseAuthenticatorSession: id => hub.releaseSession(id),
+  onAuthenticatorEmission: event => { emissions.push(event); hub.recordEmission("owner", event); },
+  sessionDir: path.join(directory, "session"), mediaDir: path.join(directory, "media") });
+  t.after(() => service.shutdown());
+  await service.initialize();
+  const socket = fake.sockets[0];
+  socket.ev.emit("connection.update", { connection: "open" });
+  await flush();
+  const command = async (id, fromMe, remoteJid) => {
+    socket.ev.emit("messages.upsert", { type: "notify", messages: [{
+      key: { id, fromMe, remoteJid }, message: { conversation: "/gpt01" }
+    }] });
+    await settleMessageQueue(service);
+  };
+  await command("shared-owner-first", true, "51911111111@s.whatsapp.net");
+  const [entry] = store.listAuthenticatorAccess(account.id);
+  assert.equal(entry.whatsappPhone, "51911111111");
+  assert.equal(entry.maxSessions, 1);
+  assert.equal(generated, 2);
+  await command("shared-client-denied", false, "720000000000@lid");
+  assert.equal(generated, 2, "la solicitud del cliente consume el mismo cupo reservado por el propietario");
+  store.updateAuthenticatorAccess(entry.id, { maxSessions: 2, expiresAt: "2099-01-01" });
+  await command("shared-client-second", false, "720000000000@lid");
+  assert.equal(generated, 4);
+  await command("shared-owner-denied", true, "720000000000@lid");
+  assert.equal(generated, 4, "el propietario tampoco puede generar un tercer código");
+  assert.deepEqual(reservations.map(r => r.maxSessions), [1, 1, 2, 2]);
+  assert.ok(reservations.every(r => r.memberId === entry.id && r.whatsappPhone === "51911111111"));
+  assert.equal(emissions.length, 2);
+  assert.ok(emissions.every(e => e.memberId === entry.id && e.whatsappPhone === "51911111111" && e.grantId));
+  const saved = store.listAuthenticatorAccess(account.id);
+  assert.equal(saved.length, 1, "PN y LID no crean dos miembros");
+  assert.equal(saved[0].maxSessions, 2);
+  assert.equal(saved[0].expiresAt, "2099-01-01");
+  assert.equal(saved[0].totalSent, 2);
+  assert.deepEqual(store.data.clients, originalClients);
+  assert.deepEqual(store.data.finance, originalFinance);
+});
+
+test("un envío del propietario que falla antes de enviar libera su reserva", async t => {
+  const directory = path.join(testRuntimeDir, "owner-grant-release");
+  const store = new JsonStore(directory);
+  const account = { id: "auth-gpt01", name: "GPT01", service: "ChatGPT Plus", command: "/gpt01" };
+  store.data.authenticatorAccounts = [account];
+  const fake = makeFakeBaileys({ registered: true });
+  const released = [];
+  let emissions = 0;
+  const service = makeService(fake, { store, authenticator: {
+    findAccountByCommand: () => account,
+    getFreshCodeByCommand: async () => { throw new Error("No hay código disponible"); }
+  }, reserveAuthenticatorSession: () => ({ allowed: true, grantId: "grant-owner" }),
+  releaseAuthenticatorSession: id => released.push(id), onAuthenticatorEmission: () => { emissions++; },
+  sessionDir: path.join(directory, "session"), mediaDir: path.join(directory, "media") });
+  t.after(() => service.shutdown());
+  await service.initialize();
+  const socket = fake.sockets[0];
+  socket.ev.emit("connection.update", { connection: "open" });
+  await flush();
+  socket.ev.emit("messages.upsert", { type: "notify", messages: [{
+    key: { id: "owner-no-code", fromMe: true, remoteJid: "51911111111@s.whatsapp.net" },
+    message: { conversation: "/gpt01" }
+  }] });
+  await settleMessageQueue(service);
+  assert.deepEqual(released, ["grant-owner"]);
+  assert.equal(emissions, 0);
+  assert.equal(socket.calls.sent.length, 0);
+});
+
 test("el bot atiende una urgencia por correo y entrega el comando autorizado", async () => {
   const fake = makeFakeBaileys({ registered: true });
   const store = makeStore();
@@ -1880,6 +1975,7 @@ test("el propietario envía un código 2FA con su comando y vigencia segura", as
     email: "privado@correo.test",
     command: "/gpt01"
   };
+  store.data.authenticatorAccounts = [account];
   let requests = 0;
   const requestedWindows = [];
   const authenticator = {
@@ -1952,6 +2048,7 @@ test("un evento repetido no vuelve a enviar el mismo código 2FA", async () => {
     service: "ChatGPT Plus",
     command: "/gpt01"
   };
+  store.data.authenticatorAccounts = [account];
   const authenticator = {
     findAccountByCommand: () => account,
     getFreshCodeByCommand: async () => ({

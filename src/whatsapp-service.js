@@ -530,6 +530,15 @@ class WhatsAppService {
     }
   }
 
+  #observerMember(entry, identity, target) {
+    const whatsappPhone = normalizeWhatsAppIdentity({
+      whatsappPhone: identity.whatsappPhone || entry.whatsappPhone,
+      whatsapp: entry.whatsapp || target
+    }).whatsappPhone;
+    return { memberId: entry.id, memberName: entry.name || identity.whatsappUsername || whatsappPhone || target,
+      whatsappPhone, maxSessions: entry.maxSessions };
+  }
+
   getAiStatus() {
     return this.ai?.getStatus() || { enabled: false, model: null };
   }
@@ -1694,7 +1703,8 @@ class WhatsAppService {
     let observerGrantId = null;
     let observerSendAttempted = false;
     try {
-      const decision = this.reserveAuthenticatorSession?.({ command: account.command, memberId: check.entry.id, maxSessions: check.entry.maxSessions }) || { allowed: true };
+      const member = this.#observerMember(check.entry, identity, target);
+      const decision = this.reserveAuthenticatorSession?.({ command: account.command, ...member }) || { allowed: true };
       if (!decision.allowed) { await this.sendText(target, decision.message); return true; }
       observerGrantId = decision.grantId;
       let fresh = await this.authenticator.getFreshCodeByCommand(
@@ -1719,8 +1729,7 @@ class WhatsAppService {
         text: formatAuthenticatorCodeMessage(fresh)
       });
       this.#recordAuthenticatorEmission({ command: fresh.command, sentAt: observerSentAt, expiresAt: fresh.expiresAt, grantId: observerGrantId,
-        memberId: check.entry.id, memberName: check.entry.name || customerLabel,
-        whatsappPhone: identity.whatsappPhone || (/^\d+@s\.whatsapp\.net$/.test(target) ? target.split("@")[0] : "") });
+        ...member });
       if (commandMessageId) {
         this.store.markCommandMessageProcessed?.(commandMessageId);
       }
@@ -2158,7 +2167,31 @@ class WhatsAppService {
       return;
     }
 
+    let observerGrantId = null;
+    let observerSendAttempted = false;
     try {
+      const identity = await this.#resolveCustomerIdentity(socket, message);
+      if (!identity?.whatsapp) throw new Error("WhatsApp no entregó una identidad válida del cliente.");
+      let entry = this.store.findAuthenticatorAccess(account.id, identity, target, message.key.remoteJidAlt || "");
+      if (!entry) {
+        const registeredClient = this.store.findClientByWhatsApp?.(identity);
+        entry = this.store.createAuthenticatorAccess(account.id, {
+          ...identity,
+          name: registeredClient?.name || identity.whatsappUsername || identity.whatsappPhone || "Cliente"
+        });
+      }
+      // Sending through the owner's command authorizes this recipient, but does
+      // not reset an existing member's expiry, linked purchase or device limit.
+      const member = this.#observerMember(entry, identity, target);
+      const decision = this.reserveAuthenticatorSession?.({ command: account.command, ...member }) || { allowed: true };
+      if (!decision.allowed) {
+        this.store.addLog("authenticator", `Envío 2FA detenido por el límite del miembro con ${account.command}`,
+          { command: account.command, authenticatorId: account.id, accessId: entry.id, chatId: target });
+        this.store.save();
+        await this.sendText(target, decision.message);
+        return;
+      }
+      observerGrantId = decision.grantId;
       let fresh = await this.authenticator.getFreshCodeByCommand(
         account.command,
         AUTHENTICATOR_SEND_WINDOW
@@ -2176,21 +2209,25 @@ class WhatsAppService {
       if (!fresh) return;
 
       const observerSentAt = new Date().toISOString();
+      observerSendAttempted = true;
       await this.#sendMessage(socket, target, {
         text: formatAuthenticatorCodeMessage(fresh)
       });
       this.#recordAuthenticatorEmission({ command: fresh.command, sentAt: observerSentAt, expiresAt: fresh.expiresAt,
-        memberName: "Envío manual del administrador",
-        whatsappPhone: /^\d+@s\.whatsapp\.net$/.test(target) ? target.split("@")[0] : "" });
+        grantId: observerGrantId, ...member });
       if (commandMessageId) {
         this.store.markCommandMessageProcessed?.(commandMessageId);
       }
+      this.store.registerAuthenticatorAccessUsage?.(entry.id, {
+        accountName: fresh.name, service: fresh.service, command: fresh.command
+      });
       this.store.addLog(
         "authenticator",
         `Código 2FA enviado con ${fresh.command} · ${fresh.service} · ${fresh.secondsRemaining} s de vigencia`,
         {
           command: fresh.command,
           authenticatorId: fresh.id,
+          accessId: entry.id,
           chatId: target,
           secondsRemaining: fresh.secondsRemaining,
           waitedMilliseconds: fresh.waitedMilliseconds
@@ -2209,6 +2246,8 @@ class WhatsAppService {
         }
       );
       this.store.save();
+    } finally {
+      if (observerGrantId && !observerSendAttempted) this.releaseAuthenticatorSession?.(observerGrantId);
     }
   }
 
