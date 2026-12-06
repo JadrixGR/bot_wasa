@@ -1705,7 +1705,10 @@ class WhatsAppService {
     try {
       const member = this.#observerMember(check.entry, identity, target);
       const decision = this.reserveAuthenticatorSession?.({ command: account.command, ...member }) || { allowed: true };
-      if (!decision.allowed) { await this.sendText(target, decision.message); return true; }
+      if (!decision.allowed) {
+        if (decision.message) await this.sendText(target, decision.message);
+        return true;
+      }
       observerGrantId = decision.grantId;
       let fresh = await this.authenticator.getFreshCodeByCommand(
         account.command,
@@ -2188,7 +2191,7 @@ class WhatsAppService {
         this.store.addLog("authenticator", `Envío 2FA detenido por el límite del miembro con ${account.command}`,
           { command: account.command, authenticatorId: account.id, accessId: entry.id, chatId: target });
         this.store.save();
-        await this.sendText(target, decision.message);
+        if (decision.message) await this.sendText(target, decision.message);
         return;
       }
       observerGrantId = decision.grantId;

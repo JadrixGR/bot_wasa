@@ -14,7 +14,7 @@ test("limita sesiones, reserva solicitudes simultáneas y libera el cupo tras ce
   const observer = hub.register("PC"), id = observer.observerId;
   hub.setAccounts(id, [{ id: "account01", alias: "GPT01", command: "/gpt01" }]);
   const request = { command: "/gpt01", memberId: "member001", maxSessions: 1 };
-  assert.equal(hub.reserveSession("owner", request).allowed, false, "no asumir una lista vacía sin lectura");
+  assert.deepEqual(hub.reserveSession("owner", request), { allowed: false, reason: "session_read_unavailable" }, "sin lectura se mantiene el control de acceso en silencio");
   assert.equal(hub.reserveSession("otro-usuario", request).allowed, true);
   assert.equal(hub.reserveSession("owner", { ...request, command: "/otra" }).allowed, true);
   const current = { key: "a".repeat(64), current: true }, customer = { key: "b".repeat(64), current: false };

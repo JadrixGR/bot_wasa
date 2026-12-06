@@ -387,7 +387,7 @@ class SecurityObserver {
       this.change(d => this.reconcileGrants(d));
     const accounts = this.data.observers.filter(o => !o.revoked).flatMap(o => o.accounts.filter(a => a.enabled && a.command === command).map(a => ({ ...a, observerId: o.id })));
     if (!accounts.length) return { allowed: true };
-    const unavailable = { allowed: false, message: "El observador todavía no puede confirmar tus sesiones. Espera un momento o comunícate con el administrador." };
+    const unavailable = { allowed: false, reason: "session_read_unavailable" };
     if (accounts.length !== 1) return unavailable;
     const account = accounts[0];
     if (this.getMembership(command,memberId)?.expired) return {allowed:false,message:"El periodo de acceso de tu registro ya venció. Renueva para volver a solicitar el código."};
@@ -403,8 +403,8 @@ class SecurityObserver {
     if (active.length >= limit) return { allowed: false, message: limit === 1 ? "Ya tienes un dispositivo conectado a la cuenta. Cierra esa sesión antes de solicitar otro código, o pide al administrador ampliar tu límite." : `Ya tienes ${active.length} sesiones conectadas y tu límite es ${limit}. Cierra una sesión antes de solicitar otro código.` };
     if (active.length + pending.length >= limit) {
       const review = pending.some(g => g.emissionId && ["review", "unconfirmed"].includes(this.grantState(g, snapshot, context).kind));
-      if (review) return { allowed: false, reason: "session_review_required", message: "El observador encontró una sesión que podría coincidir con el último código, pero no pudo confirmar a quién pertenece. Pide al administrador revisar este acceso antes de solicitar otro código." };
-      return { allowed: false, reason: "awaiting_session_read", message: "Estoy comprobando el acceso del último código enviado. Espera a que el observador actualice tus sesiones." };
+      if (review) return { allowed: false, reason: "session_review_required" };
+      return { allowed: false, reason: "awaiting_session_read" };
     }
     const grantId = crypto.randomUUID();
     this.change(d => {

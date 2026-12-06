@@ -53,7 +53,7 @@ test("ni el temporizador ni una captura del DOM recargado antes de vencer libera
   assert.equal(hub.reserveSession("owner", request).allowed, false);
   state.snapshot([], before);
   assert.deepEqual(hub.readRequests(id), [{ accountId: "account01", notBefore: code.expiresAt }]);
-  assert.equal(hub.reserveSession("owner", request).reason, "awaiting_session_read");
+  assert.deepEqual(hub.reserveSession("owner", request), { allowed: false, reason: "awaiting_session_read" });
   state.advance(); state.snapshot([], state.now());
   assert.equal(hub.reserveSession("owner", request).allowed, true);
 });
@@ -78,8 +78,7 @@ test("una coincidencia ambigua conserva el cupo y pide revisión sin recargas ur
   state.advance(30000); state.event(session.key, source); state.snapshot([session], state.now());
   assert.equal(hub.data.grants.length, 1);
   const decision = hub.reserveSession("owner", request);
-  assert.equal(decision.reason, "session_review_required");
-  assert.match(decision.message, /no pudo confirmar a quién pertenece/);
+  assert.deepEqual(decision, { allowed: false, reason: "session_review_required" });
   assert.deepEqual(hub.readRequests(id), []);
 });
 

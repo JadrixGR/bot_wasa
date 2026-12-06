@@ -1801,11 +1801,14 @@ test("propietario y cliente comparten el cupo del mismo WhatsApp, incluido LID y
   assert.equal(generated, 2);
   await command("shared-client-denied", false, "720000000000@lid");
   assert.equal(generated, 2, "la solicitud del cliente consume el mismo cupo reservado por el propietario");
+  assert.equal(socket.calls.sent.length, 1, "la espera del observador no envía explicaciones ni mensajes vacíos al cliente");
   store.updateAuthenticatorAccess(entry.id, { maxSessions: 2, expiresAt: "2099-01-01" });
   await command("shared-client-second", false, "720000000000@lid");
   assert.equal(generated, 4);
   await command("shared-owner-denied", true, "720000000000@lid");
   assert.equal(generated, 4, "el propietario tampoco puede generar un tercer código");
+  assert.equal(socket.calls.sent.length, 2, "el comando del propietario tampoco envía el aviso interno al miembro");
+  assert.ok(socket.calls.sent.every(sent => sent.content.text.includes("481205")), "solo se enviaron los dos códigos autorizados");
   assert.deepEqual(reservations.map(r => r.maxSessions), [1, 1, 2, 2]);
   assert.ok(reservations.every(r => r.memberId === entry.id && r.whatsappPhone === "51911111111"));
   assert.equal(emissions.length, 2);
