@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#07080f">
+    <title>Observadores · JadrixServs</title>
+    <link rel="icon" type="image/jpeg" href="/jadrixservs-logo.jpg">
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/observer-admin.js" defer></script>
+  </head>
+  <body>
+    <main class="panel stack" aria-label="Revisión de observadores">
+      <header class="panel-heading">
+        <div>
+          <p class="eyebrow">GPT SECURITY OBSERVER</p>
+          <h1>PCs registradas</h1>
+          <p class="muted">Revisa las cuentas y conserva las PCs que están observando o tienen registros de uso.</p>
+        </div>
+        <a class="button secondary" href="/">Volver al panel</a>
+      </header>
+      <section class="panel" aria-label="Estado de la consulta">
+        <div class="panel-heading">
+          <div>
+            <h2>Revisión del propietario</h2>
+            <p id="observer-session" class="muted">Comprobando la sesión del panel…</p>
+          </div>
+          <button id="observer-refresh" class="button primary" type="button">Actualizar</button>
+        </div>
+        <p id="observer-message" role="status" aria-live="polite">Cargando observadores…</p>
+        <p id="observer-updated" class="microcopy"></p>
+        <p class="microcopy">Solo se puede retirar un registro de más de 30 minutos sin lecturas, eventos, asociaciones ni cupos. Cada retiro requiere confirmar el nombre y el ID de la PC. Los clientes y el historial se conservan.</p>
+      </section>
+      <section id="observer-list" class="stack" aria-label="Lista de PCs" aria-busy="true"></section>
+      <noscript>Activa JavaScript para consultar los observadores. Esta página usa la sesión abierta del panel.</noscript>
+    </main>
+  </body>
+</html>
