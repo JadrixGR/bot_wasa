@@ -5,6 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const express = require("express");
 const { correlateSession } = require("./observer-correlation");
+const { accountDiagnostics } = require("./observer-diagnostics");
 
 const EXPECTED_SENDER = "51918511721";
 const RECIPIENT = "51921444991";
@@ -166,6 +167,7 @@ class SecurityObserver {
   publicStatus(id) {
     const senderReady=Boolean(this.getBot()?.getStatus().ready && this.getBot()?.getStatus().phone===EXPECTED_SENDER);
     return this.data.observers.filter(o => !id || o.id === id).map(({ tokenHash, ...o }) => ({ ...o,
+      accounts: o.accounts.map(account => ({ ...account, diagnostics: accountDiagnostics(this, o.id, account) })),
       sender: EXPECTED_SENDER, recipient: RECIPIENT,
       senderReady, lastNotice: this.data.notices.filter(n=>n.observerId===o.id).slice(-1).map(n=>({id:n.id,state:n.state}))[0] || null,
       state: o.revoked ? "REVOCADO" : o.lastSeen && this.now() - Date.parse(o.lastSeen) > 180000 ? "SIN CONEXIÓN" : o.state
