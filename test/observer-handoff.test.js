@@ -60,6 +60,180 @@ function rejectsWithoutChanges(f, reason, fn = f.prepare) {
   assert.deepEqual(f.hub.data, before); assert.equal(fs.readFileSync(f.hub.file, "utf8"), bytes);
 }
 
+function reviewFixture(t, twoCauses = false) {
+  const f = fixture(t), { hub } = f;
+  hub.setAccounts(f.target.observerId, [{ ...f.targetAccount, enabled: false }]);
+  const rows = [
+    { source: f.sourceDescriptor, target: f.targetDescriptor, sourceKey: f.sourceKey, targetKey: f.targetKey }
+  ];
+  function addRow(name, descriptor) {
+    const target = { ...descriptor, sourceTime: `English ${descriptor.sourceTime}` };
+    const row = { source: descriptor, target, sourceKey: fingerprint(f.sourceId, descriptor), targetKey: fingerprint(f.targetId, target) };
+    hub.events(f.source.observerId, [f.event(`${name}-source`, f.sourceId, row.sourceKey, descriptor, "sesion_nueva")]);
+    hub.events(f.target.observerId, [f.event(`${name}-target`, f.targetId, row.targetKey, target)]);
+    rows.push(row); return row;
+  }
+  function refresh() {
+    for (const side of ["source", "target"]) {
+      const observer = f[side], accountId = f[`${side}Id`];
+      const current = hub.data.snapshots.find(s => s.accountId === accountId).sessions.find(s => s.current);
+      f.snapshot(observer.observerId, accountId, [current, ...rows.map(row => ({ key: row[`${side}Key`], current: false, device: row[side].device }))]);
+    }
+  }
+  f.advance(59000);
+  const unknownAt = f.now();
+  hub.recordEmission("owner", { command: "/gpt1", expiresAt: new Date(unknownAt + 30000).toISOString() });
+  f.advance(10000);
+  const unknown = addRow("unknown", { ...f.sourceDescriptor, sourceTime: "6 dic 2026 a las 12:03", occurredAt: new Date(unknownAt).toISOString() });
+  refresh();
+  f.advance(110000);
+  const reviewAt = f.now(), grants = [];
+  for (const [index, memberId] of ["member02", "member03"].entries()) {
+    if (index) f.advance(31000);
+    const reserved = hub.reserveSession("owner", { command: "/gpt1", memberId });
+    assert.ok(reserved.grantId);
+    hub.recordEmission("owner", { command: "/gpt1", memberId, grantId: reserved.grantId,
+      expiresAt: new Date(reviewAt + (index ? 60000 : 30000)).toISOString() });
+    grants.push(reserved.grantId);
+  }
+  f.advance(30000);
+  const review = addRow("review", { ...f.sourceDescriptor, sourceTime: "6 dic 2026 a las 12:05", occurredAt: new Date(reviewAt).toISOString() });
+  const second = twoCauses ? addRow("review-phone", { ...review.source, device: "Phone", os: "android" }) : null;
+  refresh();
+  hub.heartbeat(f.source.observerId, { running: true }); hub.heartbeat(f.target.observerId, { running: true });
+  const enableTarget = () => hub.setAccounts(f.target.observerId, [f.targetAccount]);
+  return { ...f, rows, unknown, review, second, grants, refresh, enableTarget, reviewAt };
+}
+
+function decision(hub, memberId, maxSessions = 1) {
+  const result = hub.reserveSession("owner", { command: "/gpt1", memberId, maxSessions });
+  if (result.grantId) hub.releaseSession(result.grantId);
+  const { grantId, ...comparable } = result;
+  return comparable;
+}
+
+test("traslada una asociación, dos reviews y evidencia sin miembro conservando cada límite exactamente", t => {
+  const f = reviewFixture(t), { hub } = f;
+  const originalGrants = structuredClone(hub.data.grants), originalEvents = structuredClone(hub.data.events);
+  const before = ["member01", "member02", "member03"].map(member => [decision(hub, member, 1), decision(hub, member, 2)]);
+  assert.equal(before[1][0].reason, "session_review_required"); assert.equal(before[2][0].reason, "session_review_required");
+  f.enableTarget(); f.stop();
+  const previewData = structuredClone(hub.data), plan = f.prepare();
+  assert.equal(plan.bindingCount, 1); assert.equal(plan.reviewGrantCount, 2); assert.equal(plan.unattributedEvidenceCount, 1);
+  assert.deepEqual(hub.data, previewData);
+  f.commit(plan);
+  const after = ["member01", "member02", "member03"].map(member => [decision(hub, member, 1), decision(hub, member, 2)]);
+  assert.deepEqual(after, before);
+  assert.deepEqual(hub.data.events.slice(0, originalEvents.length), originalEvents);
+  const context = hub.grantContext();
+  for (const original of originalGrants) {
+    const retained = hub.data.grants.find(g => g.id === original.id), { transferredTo, ...content } = retained;
+    assert.deepEqual(content, original);
+    const copied = hub.data.grants.find(g => g.id === transferredTo.grantId);
+    assert.equal(copied.memberId, original.memberId); assert.equal(copied.emissionId, original.emissionId);
+    assert.equal(copied.sentAt, original.sentAt); assert.equal(copied.expiresAt, original.expiresAt);
+    assert.equal(hub.grantState(retained, context.snapshots.get(`${f.source.observerId}:${f.sourceId}`), context).kind, "transferred");
+    assert.equal(hub.grantState(copied, context.snapshots.get(`${f.target.observerId}:${f.targetId}`), context).kind,
+      f.grants.includes(original.id) ? "review" : "associated");
+  }
+  const unknown = hub.data.events.find(e => e.observerId === f.target.observerId && e.transferredFrom?.eventId === "unknown-source");
+  assert.equal(unknown.match.memberId, null); assert.equal(unknown.match.candidates.length, 1);
+  assert.equal(unknown.match.candidates[0].memberId, null);
+  const review = hub.data.events.find(e => e.observerId === f.target.observerId && e.transferredFrom?.eventId === "review-source");
+  assert.equal(review.match.memberId, null); assert.equal(review.match.candidates.length, 2);
+});
+
+test("dos causas siguen bloqueando al desaparecer una y liberan el cupo solo al desaparecer ambas", t => {
+  const f = reviewFixture(t, true), { hub } = f;
+  const sourceGrant = structuredClone(hub.data.grants.find(g => g.id === f.grants[0]));
+  f.enableTarget(); f.stop(); f.commit(f.prepare());
+  for (const [index, removed] of [[f.review.targetKey], [f.review.targetKey, f.second.targetKey]].entries()) {
+    f.advance(1000);
+    const snapshot = hub.data.snapshots.find(s => s.accountId === f.targetId);
+    f.snapshot(f.target.observerId, f.targetId, snapshot.sessions.filter(row => !removed.includes(row.key)));
+    const state = decision(hub, "member02");
+    assert.equal(state.allowed, index === 1);
+    if (!index) assert.equal(state.reason, "session_review_required");
+    const sourceSnapshot = structuredClone(hub.data.snapshots.find(s => s.accountId === f.sourceId));
+    const removedSource = [f.review.sourceKey, ...(index ? [f.second.sourceKey] : [])];
+    sourceSnapshot.sessions = sourceSnapshot.sessions.filter(row => !removedSource.includes(row.key));
+    assert.equal(hub.grantState({ ...sourceGrant, id: "control-grant" }, sourceSnapshot, hub.grantContext()).kind, index ? "unused" : "review");
+  }
+  assert.equal(decision(hub, "member01").allowed, false);
+  assert.equal(hub.data.grants.filter(g => g.observerId === f.source.observerId).length, 3, "conserva originales aunque sus clones se liberen");
+});
+
+test("no oculta una causa adicional del destino en el baseline", t => {
+  const f = reviewFixture(t); f.enableTarget();
+  const descriptor = { ...f.review.target, device: "Tablet", os: "android" }, key = fingerprint(f.targetId, descriptor);
+  f.hub.events(f.target.observerId, [f.event("additional-target", f.targetId, key, descriptor)]);
+  f.advance(1000);
+  const snapshot = f.hub.data.snapshots.find(s => s.accountId === f.targetId);
+  f.snapshot(f.target.observerId, f.targetId, [...snapshot.sessions, { key, current: false, device: "Tablet" }]);
+  rejectsWithoutChanges(f, "destination_grant_uncertain");
+});
+
+test("cambiar baseline de un grant sin cambiar review invalida el preview", t => {
+  const f = reviewFixture(t); f.enableTarget(); f.stop(); const plan = f.prepare();
+  f.hub.change(data => data.grants.find(g => g.id === f.grants[0]).baselineKeys.push("e".repeat(64)));
+  rejectsWithoutChanges(f, /cambiaron/, () => f.commit(plan));
+});
+
+test("una bandera transferredTo sin ledger no elimina ni libera una revisión", t => {
+  const f = reviewFixture(t), { hub } = f;
+  hub.change(data => { data.grants.find(g => g.id === f.grants[0]).transferredTo = { handoffId: "invented01",
+    observerId: f.target.observerId, accountId: f.targetId, grantId: "fake-grant01" }; });
+  assert.equal(decision(hub, "member02").reason, "session_review_required");
+  assert.equal(hub.publicStatus(f.source.observerId)[0].accounts[0].diagnostics.ownGrantStates.review, 2);
+});
+
+test("telemetría atrasada conserva historia y originales sin revivir restricciones retiradas", t => {
+  const f = reviewFixture(t), { hub } = f;
+  f.enableTarget(); f.stop(); const plan = f.prepare(); f.commit(plan);
+  const grantCount = hub.data.grants.length, event = f.event("late-source-event", f.sourceId,
+    f.unknown.sourceKey, f.unknown.source, "sesion_nueva");
+  hub.events(f.source.observerId, [event]); f.advance(1000); f.refresh();
+  hub.setAccounts(f.source.observerId, [f.sourceAccount]);
+  assert.equal(hub.data.observers.find(o => o.id === f.source.observerId).accounts[0].enabled, false);
+  assert.equal(hub.data.grants.length, grantCount);
+  assert.deepEqual(hub.publicStatus(f.source.observerId)[0].accounts[0].diagnostics.ownGrantStates, { transferred: 3 });
+  assert.equal(decision(hub, "member02").reason, "session_review_required");
+  assert.equal(decision(hub, "member02", 2).allowed, true, "solo una restricción activa para este miembro");
+  const before = structuredClone(hub.data); assert.equal(f.commit(plan).alreadyCompleted, true); assert.deepEqual(hub.data, before);
+});
+
+test("un segundo relevo conserva review y no vuelve a aplicar grants históricos del primero", t => {
+  const f = reviewFixture(t), { hub } = f; f.enableTarget(); f.stop(); f.commit(f.prepare());
+  const next = hub.register("PC siguiente"), nextId = "00000000-0000-0000-0000-000000000003";
+  hub.setAccounts(next.observerId, [{ id: nextId, alias: "GPT1 siguiente", command: "/gpt1" }]);
+  f.advance(1000);
+  const nextRows = f.rows.map(row => {
+    const descriptor = { ...row.target, sourceTime: `Siguiente ${row.target.sourceTime}` };
+    return { descriptor, key: fingerprint(nextId, descriptor), current: false, device: descriptor.device };
+  });
+  hub.events(next.observerId, [...nextRows.map((row, index) => f.event(`next-event0${index}`, nextId, row.key, row.descriptor)),
+    f.event("next-current01", nextId, "c".repeat(64), { ...f.targetDescriptor, occurredAt: new Date(f.now() - 86400000).toISOString() })]);
+  f.snapshot(next.observerId, nextId, [{ key: "c".repeat(64), current: true, device: "Computer" }, ...nextRows]);
+  hub.heartbeat(next.observerId, { running: true }); hub.heartbeat(f.target.observerId, { running: false });
+  const plan = hub.handoffAccount(f.target.observerId, f.targetId);
+  assert.equal(plan.reviewGrantCount, 2); assert.equal(plan.bindingCount, 1);
+  hub.handoffAccount(f.target.observerId, f.targetId, { dryRun: false, expectedPlan: plan.planHash });
+  assert.equal(hub.data.grants.length, 9);
+  assert.deepEqual(hub.publicStatus(f.source.observerId)[0].accounts[0].diagnostics.ownGrantStates, { transferred: 3 });
+  assert.deepEqual(hub.publicStatus(f.target.observerId)[0].accounts[0].diagnostics.ownGrantStates, { transferred: 3 });
+  assert.deepEqual(hub.publicStatus(next.observerId)[0].accounts[0].diagnostics.ownGrantStates, { associated: 1, review: 2 });
+  assert.equal(decision(hub, "member02").reason, "session_review_required");
+  assert.equal(decision(hub, "member02", 2).allowed, true);
+});
+
+test("evidencia sin miembro o fila causal review no verificables bloquean sin omitirlas", async t => {
+  for (const which of ["unknown", "review"]) await t.test(which, t => {
+    const f = reviewFixture(t); f.enableTarget();
+    f.hub.change(data => { data.snapshots.find(s => s.accountId === f.targetId).sessions.find(s => s.key === f[which].targetKey).ambiguous = true; });
+    rejectsWithoutChanges(f, "destination_session_not_unique");
+  });
+});
+
 test("fingerprint reproduce Python ensure_ascii incluso pares Unicode", () => {
   assert.equal(fingerprint("00000000-0000-0000-0000-000000000001", { service: "ChatGPT Web", device: "Portátil 🖥",
     os: "windows", sourceTime: "6 dic 2026 a las 12:01 p. m." }), "c22a9bdceae0cabe1e4ae6e07aec17fc7370c2512ab9a73db65bec9934649978");
@@ -81,7 +255,11 @@ test("preview es puro; commit entre idiomas conserva asociación, historial y cu
   assert.equal(hub.data.observers.find(o => o.id === f.source.observerId).accounts[0].enabled, false);
   assert.equal(hub.data.observers.find(o => o.id === f.target.observerId).accounts[0].enabled, true);
   assert.deepEqual(hub.data.events.slice(0, original.events.length), original.events);
-  for (const property of ["grants", "emissions", "snapshots", "notices"]) assert.deepEqual(hub.data[property], original[property]);
+  for (const property of ["emissions", "snapshots", "notices"]) assert.deepEqual(hub.data[property], original[property]);
+  const archived = hub.data.grants.find(grant => grant.id === original.grants[0].id);
+  const { transferredTo, ...preserved } = archived;
+  assert.deepEqual(preserved, original.grants[0]); assert.ok(transferredTo);
+  assert.equal(hub.data.grants.find(grant => grant.id === transferredTo.grantId).emissionId, archived.emissionId);
   assert.equal(hub.data.revocations[0].state, "cancelled");
   const copied = hub.data.events.at(-1);
   assert.equal(copied.transferredFrom.eventId, "source-event01"); assert.equal(copied.sessionKey, f.targetKey);
@@ -120,13 +298,13 @@ test("nueva emisión ambigua después del preview impide el commit sin pérdida 
   const initial = Date.parse(f.sourceDescriptor.occurredAt);
   f.hub.recordEmission("owner", { command: "/gpt1", memberId: "member02", memberName: "Otro cliente",
     sentAt: new Date(initial + 1000).toISOString(), expiresAt: new Date(initial + 31000).toISOString() });
-  rejectsWithoutChanges(f, "source_association_uncertain", () => f.commit(plan));
+  rejectsWithoutChanges(f, /cambiaron/, () => f.commit(plan));
 });
 
 test("una asociación guardada sin evidencia suficiente no se omite durante el relevo", t => {
   const f = fixture(t);
   f.hub.change(data => { data.emissions = []; data.events.find(e => e.id === "source-event01").match.candidates = []; });
-  rejectsWithoutChanges(f, "source_association_uncertain");
+  rejectsWithoutChanges(f, "grant_evidence_inconsistent");
 });
 
 test("asociación coincidente ya presente se conserva sin duplicar eventos", t => {
@@ -167,7 +345,7 @@ test("no asigna solamente por hora ni acepta descriptor manipulado", async t => 
 
 test("ambigüedad, sesión actual, ordinal duplicado y asociación incompatible bloquean el relevo", async t => {
   const scenarios = {
-    sourceAmbiguous: ["source_association_uncertain", (f, d) => { d.snapshots.find(s => s.accountId === f.sourceId).sessions[1].ambiguous = true; }],
+    sourceAmbiguous: ["grant_evidence_inconsistent", (f, d) => { d.snapshots.find(s => s.accountId === f.sourceId).sessions[1].ambiguous = true; }],
     targetAmbiguous: ["destination_session_not_unique", (f, d) => { d.snapshots.find(s => s.accountId === f.targetId).sessions[1].ambiguous = true; }],
     targetCurrent: ["destination_session_not_unique", (f, d) => { const s = d.snapshots.find(s => s.accountId === f.targetId); s.sessions[0].current = false; s.sessions[1].current = true; }],
     duplicate: ["destination_descriptor_uncertain", (f, d) => {
@@ -208,7 +386,7 @@ test("relojes, identidad canónica, destino no único y cierre en ejecución fal
   });
 });
 
-test("grants reservados, sin confirmar o ambiguos impiden cambiar la autoridad", async t => {
+test("grants pendientes o evidencia incoherente impiden cambiar la autoridad", async t => {
   for (const kind of ["reserved", "unconfirmed", "awaiting_read", "review"]) await t.test(kind, t => {
     const f = fixture(t);
     f.hub.change(data => {
@@ -222,7 +400,7 @@ test("grants reservados, sin confirmar o ambiguos impiden cambiar la autoridad",
       data.grants.push(grant);
     });
     assert.equal(f.hub.publicStatus(f.source.observerId)[0].accounts[0].diagnostics.ownGrantStates[kind], 1);
-    rejectsWithoutChanges(f, "grant_requires_review");
+    rejectsWithoutChanges(f, kind === "review" ? "grant_evidence_inconsistent" : "grant_requires_review");
   });
 });
 

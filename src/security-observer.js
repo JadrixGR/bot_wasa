@@ -6,7 +6,7 @@ const crypto = require("node:crypto");
 const express = require("express");
 const { correlateSession } = require("./observer-correlation");
 const { accountDiagnostics } = require("./observer-diagnostics");
-const { prepareAccountHandoff, publicPlan } = require("./observer-handoff");
+const { prepareAccountHandoff, publicPlan, isTransferredGrant, applyHandoffEvidence } = require("./observer-handoff");
 
 const EXPECTED_SENDER = "51918511721";
 const RECIPIENT = "51921444991";
@@ -215,17 +215,18 @@ class SecurityObserver {
       if (!plan.sourceStopped) fail("Detén el observador de origen antes de confirmar el relevo.", 409);
       const source = data.observers.find(observer => observer.id === observerId);
       const target = data.observers.find(observer => observer.id === plan.targetObserverId);
-      const targetAccount = target.accounts.find(account => account.id === plan.targetAccountId);
-      if (data.events.length + plan.bindings.filter(binding => !binding.targetEventId).length > 20000)
+      if (data.events.length + plan.evidence.reduce((count, row) => count + row.events.filter(event => !event.targetEventId).length, 0) > 20000)
         fail("El historial necesita espacio antes de transferir las asociaciones.", 507);
       const at = new Date(this.now()).toISOString(), handoffId = crypto.randomUUID();
-      for (const binding of plan.bindings) {
-        if (binding.targetEventId) continue;
-        const original = data.events.find(event => event.id === binding.sourceEventId && event.observerId === observerId);
-        data.events.push({ ...structuredClone(original), id: crypto.randomUUID(), observerId: target.id,
-          accountId: targetAccount.id, alias: targetAccount.alias, service: targetAccount.service, sessionKey: binding.targetSessionKey,
-          device: binding.targetDescriptor.device, os: binding.targetDescriptor.os, sourceTime: binding.targetDescriptor.sourceTime,
-          transferredFrom: { handoffId, observerId, accountId, eventId: original.id, sessionKey: original.sessionKey, at } });
+      applyHandoffEvidence(data, plan, handoffId, at, crypto.randomUUID);
+      const grantTransfers = [];
+      for (const transfer of plan.grants) {
+        const original = data.grants.find(grant => grant.id === transfer.sourceGrantId);
+        const grantId = crypto.randomUUID();
+        data.grants.push({ ...structuredClone(original), id: grantId, observerId: target.id, accountId: plan.targetAccountId,
+          baselineKeys: transfer.baselineKeys, transferredFrom: { handoffId, observerId, accountId, grantId: original.id, at } });
+        original.transferredTo = { handoffId, observerId: target.id, accountId: plan.targetAccountId, grantId, at };
+        grantTransfers.push({ ...transfer, targetGrantId: grantId });
       }
       source.accounts.find(account => account.id === accountId).enabled = false;
       for (const job of data.revocations.filter(job => job.observerId === observerId && job.accountId === accountId && job.state === "pending"))
@@ -233,10 +234,11 @@ class SecurityObserver {
       // This operation only transfers evidence. It does not send messages,
       // close sessions, remove grants/history, or change customer records.
       const result = { dryRun: false, completed: true, handoffId, ...publicPlan(plan) };
-      data.handoffs.push({ sourceObserverId: observerId, sourceAccountId: accountId, planHash: plan.planHash, at,
-        targetObserverId: target.id, targetAccountId: targetAccount.id, bindings: plan.bindings, result });
+      data.handoffs.push({ id: handoffId, sourceObserverId: observerId, sourceAccountId: accountId, planHash: plan.planHash, at,
+        targetObserverId: target.id, targetAccountId: plan.targetAccountId, evidence: plan.evidence, grantTransfers, result });
       data.audit.push({ action: "observer_account_handoff", observerId, targetObserverId: target.id,
-        accountId, targetAccountId: targetAccount.id, bindingCount: plan.bindings.length, handoffId, at });
+        accountId, targetAccountId: plan.targetAccountId, bindingCount: result.bindingCount,
+        reviewGrantCount: result.reviewGrantCount, unattributedEvidenceCount: result.unattributedEvidenceCount, handoffId, at });
       return result;
     });
   }
@@ -251,9 +253,11 @@ class SecurityObserver {
       account.get(event.sessionKey).push(event);
     }
     return { events, emissions: new Map(d.emissions.map(e => [e.id, e])),
+      transferredGrants: new Set(d.grants.filter(grant => isTransferredGrant(grant, d)).map(grant => grant.id)),
       snapshots: new Map(d.snapshots.map(s => [`${s.observerId}:${s.accountId}`, s])) };
   }
-  grantState(grant, snapshot, context, previous = null) {
+  grantState(grant, snapshot, context, previous = null, explain = false) {
+    if (context.transferredGrants?.has(grant.id)) return { kind: "transferred", notBefore: null };
     const emission = context.emissions.get(grant.emissionId);
     const sentAt = Date.parse(grant.sentAt || emission?.sentAt);
     const expiresAt = Date.parse(grant.expiresAt || emission?.expiresAt);
@@ -262,28 +266,38 @@ class SecurityObserver {
     const events = context.events.get(`${snapshot.observerId}:${snapshot.accountId}`) || new Map();
     const baseline = new Set(grant.baselineKeys || []);
     const related = key => (events.get(key) || []).filter(e => e.match?.candidates?.some(c => c.emissionId === grant.emissionId));
-    let unresolved = false;
+    const causes = [];
+    const result = kind => ({ kind, notBefore, ...(explain ? { causes } : {}) });
     for (const session of snapshot.sessions) {
       if (session.current || baseline.has(session.key)) continue;
       const evidence = events.get(session.key) || [];
       if (Number.isFinite(sentAt) && evidence.some(e => Date.parse(e.detectedAt) < sentAt)) continue;
       const matches = related(session.key);
-      if (!session.ambiguous && matches.some(e => e.match.memberId === grant.memberId)) return { kind: "associated", notBefore };
-      if (matches.length) { unresolved = true; continue; }
+      if (!session.ambiguous && matches.some(e => e.match.memberId === grant.memberId)) {
+        causes.push({ sessionKey: session.key, kind: "associated", reasons: ["matching_member"] }); continue;
+      }
+      if (matches.length) {
+        causes.push({ sessionKey: session.key, kind: "review", reasons: [session.ambiguous ? "ambiguous_row" : "ambiguous_match"] }); continue;
+      }
       const timedEvidence = evidence.filter(e => Number.isFinite(Date.parse(e.occurredAt)));
       // A newly observed, unrelated login must not hold every member's slot.
       // Keep the slot only if its source minute could overlap this code, or if
       // the observer has not supplied enough timestamp evidence to exclude it.
-      if (!timedEvidence.length || !Number.isFinite(sentAt) || !Number.isFinite(expiresAt) ||
-        timedEvidence.some(e => sentAt < Date.parse(e.occurredAt) + 60000 && expiresAt > Date.parse(e.occurredAt))) unresolved = true;
+      const reasons = [];
+      if (!timedEvidence.length) reasons.push("missing_session_evidence");
+      if (!Number.isFinite(sentAt) || !Number.isFinite(expiresAt)) reasons.push("incomplete_code_window");
+      if (timedEvidence.some(e => sentAt < Date.parse(e.occurredAt) + 60000 && expiresAt > Date.parse(e.occurredAt))) reasons.push("overlapping_source_minute");
+      if (reasons.length) causes.push({ sessionKey: session.key, kind: "review", reasons });
     }
+    if (causes.some(cause => cause.kind === "associated")) return result("associated");
+    const unresolved = causes.length > 0;
     const departed = previous?.sessions.some(session => !session.current && !baseline.has(session.key) && related(session.key).length &&
       !snapshot.sessions.some(current => current.key === session.key));
-    if (departed && !unresolved) return { kind: "unused", notBefore };
-    if (!Number.isFinite(expiresAt)) return { kind: "unconfirmed", notBefore };
+    if (departed && !unresolved) return result("unused");
+    if (!Number.isFinite(expiresAt)) return result("unconfirmed");
     const refreshedAt = Date.parse(snapshot.refreshedAt || snapshot.capturedAt);
-    if (!Number.isFinite(refreshedAt) || refreshedAt < expiresAt) return { kind: "awaiting_read", notBefore };
-    return { kind: unresolved ? "review" : "unused", notBefore };
+    if (!Number.isFinite(refreshedAt) || refreshedAt < expiresAt) return result("awaiting_read");
+    return result(unresolved ? "review" : "unused");
   }
   reconcileGrants(d, previous = null) {
     const context = this.grantContext(d);
@@ -375,7 +389,7 @@ class SecurityObserver {
     const context = this.grantContext();
     const pending = this.data.grants.filter(g => g.command === command && g.memberId === memberId &&
       (!g.observerId || g.observerId === account.observerId && g.accountId === account.id) &&
-      (g.emissionId || g.until > this.now()) && (!g.emissionId || this.grantState(g, snapshot, context).kind !== "associated"));
+      (g.emissionId || g.until > this.now()) && (!g.emissionId || !["associated", "transferred"].includes(this.grantState(g, snapshot, context).kind)));
     const limit = Number.isInteger(maxSessions) && maxSessions >= 1 && maxSessions <= 20 ? maxSessions : 1;
     if (active.length >= limit) return { allowed: false, message: limit === 1 ? "Ya tienes un dispositivo conectado a la cuenta. Cierra esa sesión antes de solicitar otro código, o pide al administrador ampliar tu límite." : `Ya tienes ${active.length} sesiones conectadas y tu límite es ${limit}. Cierra una sesión antes de solicitar otro código.` };
     if (active.length + pending.length >= limit) {
