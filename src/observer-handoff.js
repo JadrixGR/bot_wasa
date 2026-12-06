@@ -94,14 +94,21 @@ function applyHandoffEvidence(data, plan, handoffId, at, nextId) {
   }
 }
 
-function grantEvidenceConsistent(grant, data) {
+function grantEvidenceWindow(grant, data) {
   const candidates = data.events.filter(event => event.observerId === grant.observerId && event.accountId === grant.accountId)
     .flatMap(event => event.match?.candidates || []).filter(candidate => candidate.emissionId === grant.emissionId);
   const emission = data.emissions.find(value => value.id === grant.emissionId);
   const evidence = [...candidates, ...(emission ? [emission] : [])];
-  return grant.memberId && Number.isFinite(Date.parse(grant.sentAt)) && Number.isFinite(Date.parse(grant.expiresAt)) &&
+  // Older grants only stored emissionId. Recover absent fields from that exact
+  // emission, as grantState does; never replace an explicit invalid/conflicting value.
+  const sentAt = Object.hasOwn(grant, "sentAt") ? grant.sentAt : emission?.sentAt;
+  const expiresAt = Object.hasOwn(grant, "expiresAt") ? grant.expiresAt : emission?.expiresAt;
+  const consistent = grant.memberId && (!emission || emission.command === grant.command) &&
+    typeof sentAt === "string" && typeof expiresAt === "string" &&
+    Number.isFinite(Date.parse(sentAt)) && Number.isFinite(Date.parse(expiresAt)) &&
     evidence.length && evidence.every(value => (value.memberId || value.whatsappPhone) === grant.memberId &&
-      Date.parse(value.sentAt) === Date.parse(grant.sentAt) && Date.parse(value.expiresAt) === Date.parse(grant.expiresAt));
+      Date.parse(value.sentAt) === Date.parse(sentAt) && Date.parse(value.expiresAt) === Date.parse(expiresAt));
+  return consistent ? { sentAt, expiresAt } : null;
 }
 
 const causeSignature = causes => JSON.stringify(causes.map(cause => ({ ...cause, reasons: [...cause.reasons].sort() }))
@@ -139,10 +146,11 @@ function prepareAccountHandoff(hub, sourceObserverId, sourceAccountId, data = hu
     if (["associated", "review"].includes(state)) {
       if (grant.observerId !== source.id || grant.accountId !== sourceAccount.id)
         reject("other_bound_observer", "Otro observador conserva cupos activos para esta cuenta; necesita una revisión separada.");
-      if (!grantEvidenceConsistent(grant, data) || !assessment.causes?.length ||
+      const window = grantEvidenceWindow(grant, data);
+      if (!window || !assessment.causes?.length ||
           assessment.causes.some(cause => cause.reasons.some(reason => ["missing_session_evidence", "incomplete_code_window", "ambiguous_row"].includes(reason))))
         reject("grant_evidence_inconsistent", "La evidencia de un cupo no permite conservar su restricción con certeza.");
-      activeGrants.push({ grant, assessment });
+      activeGrants.push({ grant, assessment, window });
       for (const cause of assessment.causes) causalKeys.add(cause.sessionKey);
     }
     grantStates.push({ id: grant.id, state, evidenceHash: digest(JSON.stringify(grant)) });
@@ -190,13 +198,13 @@ function prepareAccountHandoff(hub, sourceObserverId, sourceAccountId, data = hu
   let eventOrdinal = 0;
   applyHandoffEvidence(simulation, plan, "preview", new Date(hub.now()).toISOString(), () => `preview-event-${++eventOrdinal}`);
   const targetContext = hub.grantContext(simulation);
-  for (const { grant, assessment } of activeGrants) {
+  for (const { grant, assessment, window } of activeGrants) {
     const causes = assessment.causes.map(cause => ({ ...cause,
       sessionKey: evidence.find(row => row.sourceSessionKey === cause.sessionKey)?.targetSessionKey }));
     if (causes.some(cause => !cause.sessionKey)) reject("grant_evidence_inconsistent", "Falta una fila que mantiene un cupo del origen.");
     // First inspect the whole destination, without a baseline concealing any
     // additional uncertainty. Then require identical causal rows with the final baseline.
-    const copied = { ...grant, id: `preview-grant-${grant.id}`, observerId: target.id, accountId: targetAccount.id, baselineKeys: [] };
+    const copied = { ...grant, ...window, id: `preview-grant-${grant.id}`, observerId: target.id, accountId: targetAccount.id, baselineKeys: [] };
     const uncovered = hub.grantState(copied, targetSnapshot, targetContext, null, true);
     if (uncovered.kind !== assessment.kind || causeSignature(uncovered.causes || []) !== causeSignature(causes))
       reject("destination_grant_uncertain", "El destino no conserva exactamente las mismas causas del cupo; no se ocultarán filas en su base.");
@@ -204,7 +212,7 @@ function prepareAccountHandoff(hub, sourceObserverId, sourceAccountId, data = hu
     const checked = hub.grantState(copied, targetSnapshot, targetContext, null, true);
     if (checked.kind !== assessment.kind || causeSignature(checked.causes || []) !== causeSignature(causes))
       reject("destination_grant_uncertain", "La restricción cambiaría durante el relevo.");
-    plan.grants.push({ sourceGrantId: grant.id, state: assessment.kind, baselineKeys: copied.baselineKeys,
+    plan.grants.push({ sourceGrantId: grant.id, state: assessment.kind, window, baselineKeys: copied.baselineKeys,
       sourceCauses: assessment.causes, targetCauses: causes, evidenceHash: digest(JSON.stringify(grant)) });
   }
   return { ...plan, planHash: digest(JSON.stringify(plan)), sourceStopped: source.state === "DETENIDO",

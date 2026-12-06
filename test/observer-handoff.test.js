@@ -226,6 +226,45 @@ test("un segundo relevo conserva review y no vuelve a aplicar grants históricos
   assert.equal(decision(hub, "member02", 2).allowed, true);
 });
 
+test("grants heredados recuperan ventana de su emisión exacta y sobreviven a su poda sin alterar originales", t => {
+  const f = reviewFixture(t), { hub } = f;
+  hub.change(data => { for (const grant of data.grants) { delete grant.sentAt; delete grant.expiresAt; } });
+  const originals = structuredClone(hub.data.grants);
+  const before = ["member01", "member02", "member03"].map(member => decision(hub, member));
+  f.enableTarget(); f.stop(); const plan = f.prepare();
+  assert.equal(plan.bindingCount, 1); assert.equal(plan.reviewGrantCount, 2); f.commit(plan);
+  for (const original of originals) {
+    const archived = hub.data.grants.find(grant => grant.id === original.id), { transferredTo, ...content } = archived;
+    assert.deepEqual(content, original); assert.equal(Object.hasOwn(archived, "sentAt"), false);
+    const copied = hub.data.grants.find(grant => grant.id === transferredTo.grantId);
+    const emission = hub.data.emissions.find(value => value.id === original.emissionId);
+    assert.equal(copied.sentAt, emission.sentAt); assert.equal(copied.expiresAt, emission.expiresAt);
+  }
+  hub.change(data => { data.emissions = []; });
+  assert.deepEqual(["member01", "member02", "member03"].map(member => decision(hub, member)), before);
+  assert.deepEqual(hub.publicStatus(f.source.observerId)[0].accounts[0].diagnostics.ownGrantStates, { transferred: 3 });
+  assert.deepEqual(hub.publicStatus(f.target.observerId)[0].accounts[0].diagnostics.ownGrantStates, { associated: 1, review: 2 });
+});
+
+test("compatibilidad heredada nunca sustituye evidencia explícita inválida o contradictoria", async t => {
+  const cases = {
+    invalidDate: (f, d, g) => { g.sentAt = "invalid"; },
+    emptyDate: (f, d, g) => { g.sentAt = ""; },
+    nullDate: (f, d, g) => { g.sentAt = null; },
+    conflictingSentAt: (f, d, g) => { g.sentAt = new Date(f.reviewAt + 2000).toISOString(); },
+    conflictingExpiresAt: (f, d, g) => { g.expiresAt = new Date(f.reviewAt + 29000).toISOString(); },
+    differentMember: (f, d, g) => { g.memberId = "unrelated-member"; },
+    differentCommand: (f, d, g) => { d.emissions.find(e => e.id === g.emissionId).command = "/gpt2"; },
+    missingEmission: (f, d, g) => { delete g.sentAt; delete g.expiresAt; d.emissions = d.emissions.filter(e => e.id !== g.emissionId); },
+    conflictingCandidate: (f, d, g) => { d.events.find(e => e.id === "review-source").match.candidates.find(c => c.emissionId === g.emissionId).sentAt = new Date(f.reviewAt + 2000).toISOString(); }
+  };
+  for (const [name, change] of Object.entries(cases)) await t.test(name, t => {
+    const f = reviewFixture(t); f.enableTarget();
+    f.hub.change(data => change(f, data, data.grants.find(g => g.id === f.grants[0])));
+    rejectsWithoutChanges(f, name === "missingEmission" ? "grant_requires_review" : "grant_evidence_inconsistent");
+  });
+});
+
 test("evidencia sin miembro o fila causal review no verificables bloquean sin omitirlas", async t => {
   for (const which of ["unknown", "review"]) await t.test(which, t => {
     const f = reviewFixture(t); f.enableTarget();

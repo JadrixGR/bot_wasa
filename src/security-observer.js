@@ -223,7 +223,7 @@ class SecurityObserver {
       for (const transfer of plan.grants) {
         const original = data.grants.find(grant => grant.id === transfer.sourceGrantId);
         const grantId = crypto.randomUUID();
-        data.grants.push({ ...structuredClone(original), id: grantId, observerId: target.id, accountId: plan.targetAccountId,
+        data.grants.push({ ...structuredClone(original), ...transfer.window, id: grantId, observerId: target.id, accountId: plan.targetAccountId,
           baselineKeys: transfer.baselineKeys, transferredFrom: { handoffId, observerId, accountId, grantId: original.id, at } });
         original.transferredTo = { handoffId, observerId: target.id, accountId: plan.targetAccountId, grantId, at };
         grantTransfers.push({ ...transfer, targetGrantId: grantId });
