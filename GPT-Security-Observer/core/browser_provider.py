@@ -47,6 +47,9 @@ class BrowserProvider:
         if state.get("clientId") and state["clientId"] != payload.get("clientId"):
             raise ValueError("Esta cuenta ya está vinculada a otro perfil de navegador")
         now = utc_now()
+        refreshed_at = utc(payload["refreshedAt"]) if payload.get("refreshedAt") else None
+        if refreshed_at and datetime.fromisoformat(refreshed_at.replace("Z", "+00:00")) > datetime.fromisoformat(now.replace("Z", "+00:00")):
+            raise ValueError("La recarga no puede ser posterior a la lectura")
         client_id = str(payload.get("clientId", ""))
         if not re.fullmatch(r"[a-f0-9-]{36}", client_id):
             raise ValueError("Perfil de navegador inválido")
@@ -108,6 +111,8 @@ class BrowserProvider:
                                     "browser:" + row["fingerprint"])
             next_state.update({"sessions": signatures, "rows": normalized, "capturedAt": now,
                                "status": "OBSERVANDO", "missing": sorted(previous - set(signatures))})
+            if refreshed_at:
+                next_state["refreshedAt"] = refreshed_at
             recovery_key = "recovery_" + account["id"]
             recovery = self.repo.state(recovery_key, {})
             if recovery.get("status") == "RECONECTANDO":

@@ -57,11 +57,13 @@ test("otra emisión del mismo minuto invalida la asociación y cancela el cierre
   const { observerId: id } = hub.register("PC");
   hub.setAccounts(id, [{ id: "account01", alias: "GPT01", command: "/gpt01" }]);
   hub.recordEmission("owner", { command: "/gpt01", memberId: "member001", sentAt: new Date(now).toISOString(), expiresAt: new Date(now + 30000).toISOString() });
+  const source = now;
   const event = { id: "event001", accountId: "account01", eventType: "sesion_nueva", sessionKey: "b".repeat(64),
-    source: "browser", state: "REQUIERE REVISIÓN", occurredAt: new Date(now).toISOString(), detectedAt: new Date(now).toISOString() };
+    source: "browser", state: "REQUIERE REVISIÓN", occurredAt: new Date(source).toISOString(), detectedAt: new Date(source + 25000).toISOString() };
+  now += 25000;
   hub.events(id, [event]);
-  const secondSentAt = now + 20000;
-  now += 61000;
+  const secondSentAt = source + 20000;
+  now += 36000;
   hub.setSnapshots(id, [{ accountId: "account01", capturedAt: new Date(now).toISOString(),
     sessions: [{ key: "a".repeat(64), current: true }, { key: event.sessionKey, current: false }] }]);
   const [job] = hub.revocations(id);

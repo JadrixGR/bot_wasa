@@ -4,7 +4,7 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.0.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.1.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
@@ -42,6 +42,8 @@ En el panel del bot, **Autenticador → Accesos → Editar**, configura **Sesion
 
 Una sesión nueva asociada de forma única por horario ocupa el cupo del solicitante probable. Una lectura estable posterior que ya no incluya esa sesión libera el cupo. Mientras se comprueba el último código enviado, se reserva temporalmente un cupo para impedir solicitudes simultáneas. Las coincidencias ambiguas requieren revisión; no se atribuyen automáticamente a una persona.
 
+Al vencer el código se solicita una lectura adicional de esa cuenta, sin esperar los dos minutos de la consulta habitual. El observador consulta estas solicitudes cada cinco segundos y vuelve a cargar la lista al llegar la hora de vencimiento exacta del código. Si la nueva lectura confirma que no apareció una sesión compatible, el cupo queda libre para pedir otro código. Una sesión de otra hora no retiene ese cupo. Si la lectura no está disponible o una sesión es ambigua, el bot explica la comprobación pendiente o la revisión necesaria; el cronómetro por sí solo no demuestra que nadie entró.
+
 Si la cuenta está monitorizada pero no hay una lectura fiable de los últimos cinco minutos, el bot pide esperar o contactar al administrador. Esto evita afirmar que todos salieron cuando se perdió la fuente. Desactivar el monitoreo de esa cuenta suspende este control. Cada miembro corresponde a su WhatsApp dentro de la cuenta: los códigos que solicita el cliente y los que el propietario envía mediante el comando del bot usan el mismo registro y el mismo límite. Un envío del propietario crea el acceso si aún no existe, con un dispositivo por defecto, y conserva un límite de dos o más que ya se haya autorizado.
 
 ## Vencimientos y cierre individual
@@ -73,6 +75,7 @@ Todas las rutas se encuentran bajo `/api/observer`, requieren HTTPS en producci�
 | `POST /heartbeat` | Token de PC | Disponibilidad del proceso |
 | `PUT /accounts` | Token de PC | Alias y comandos, sin secretos |
 | `PUT /snapshots` | Token de PC | Lecturas estables y referencias locales de sesiones |
+| `GET /read-requests` | Token de PC | Cuentas que necesitan una lectura al vencer un código, sin credenciales ni códigos |
 | `PATCH /preferences` | Token de PC | Preferencia de avisos de esa PC |
 | `GET /policies` | Propietario o token | Modelos de dispositivos bloqueados |
 | `PUT /policies` | Propietario | Modificar la lista de modelos bloqueados |

@@ -60,6 +60,7 @@ class SecurityObserver {
       this.data.notices = this.data.notices.filter(n => n.id !== notice.id);
       this.technicalCondition(this.data, this.data.events.find(e => e.id === notice.eventId && e.observerId === notice.observerId));
     }
+    this.reconcileGrants(this.data);
   }
   change(fn) {
     const next = structuredClone(this.data);
@@ -192,6 +193,75 @@ class SecurityObserver {
     });
     return { ok: true };
   }
+  grantContext(d = this.data) {
+    const events = new Map();
+    for (const event of d.events) {
+      if (!event.sessionKey || event.source !== "browser" || event.simulated) continue;
+      const scope = `${event.observerId}:${event.accountId}`;
+      if (!events.has(scope)) events.set(scope, new Map());
+      const account = events.get(scope);
+      if (!account.has(event.sessionKey)) account.set(event.sessionKey, []);
+      account.get(event.sessionKey).push(event);
+    }
+    return { events, emissions: new Map(d.emissions.map(e => [e.id, e])),
+      snapshots: new Map(d.snapshots.map(s => [`${s.observerId}:${s.accountId}`, s])) };
+  }
+  grantState(grant, snapshot, context, previous = null) {
+    const emission = context.emissions.get(grant.emissionId);
+    const sentAt = Date.parse(grant.sentAt || emission?.sentAt);
+    const expiresAt = Date.parse(grant.expiresAt || emission?.expiresAt);
+    const notBefore = Number.isFinite(expiresAt) ? new Date(expiresAt).toISOString() : null;
+    if (!snapshot) return { kind: "awaiting_read", notBefore };
+    const events = context.events.get(`${snapshot.observerId}:${snapshot.accountId}`) || new Map();
+    const baseline = new Set(grant.baselineKeys || []);
+    const related = key => (events.get(key) || []).filter(e => e.match?.candidates?.some(c => c.emissionId === grant.emissionId));
+    let unresolved = false;
+    for (const session of snapshot.sessions) {
+      if (session.current || baseline.has(session.key)) continue;
+      const evidence = events.get(session.key) || [];
+      if (Number.isFinite(sentAt) && evidence.some(e => Date.parse(e.detectedAt) < sentAt)) continue;
+      const matches = related(session.key);
+      if (!session.ambiguous && matches.some(e => e.match.memberId === grant.memberId)) return { kind: "associated", notBefore };
+      if (matches.length) { unresolved = true; continue; }
+      const timedEvidence = evidence.filter(e => Number.isFinite(Date.parse(e.occurredAt)));
+      // A newly observed, unrelated login must not hold every member's slot.
+      // Keep the slot only if its source minute could overlap this code, or if
+      // the observer has not supplied enough timestamp evidence to exclude it.
+      if (!timedEvidence.length || !Number.isFinite(sentAt) || !Number.isFinite(expiresAt) ||
+        timedEvidence.some(e => sentAt < Date.parse(e.occurredAt) + 60000 && expiresAt > Date.parse(e.occurredAt))) unresolved = true;
+    }
+    const departed = previous?.sessions.some(session => !session.current && !baseline.has(session.key) && related(session.key).length &&
+      !snapshot.sessions.some(current => current.key === session.key));
+    if (departed && !unresolved) return { kind: "unused", notBefore };
+    if (!Number.isFinite(expiresAt)) return { kind: "unconfirmed", notBefore };
+    const refreshedAt = Date.parse(snapshot.refreshedAt || snapshot.capturedAt);
+    if (!Number.isFinite(refreshedAt) || refreshedAt < expiresAt) return { kind: "awaiting_read", notBefore };
+    return { kind: unresolved ? "review" : "unused", notBefore };
+  }
+  reconcileGrants(d, previous = null) {
+    const context = this.grantContext(d);
+    const before = d.grants.length;
+    d.grants = d.grants.filter(grant => {
+      if (!grant.emissionId) return true;
+      const snapshot = context.snapshots.get(`${grant.observerId}:${grant.accountId}`);
+      const old = previous?.observerId === grant.observerId && previous?.accountId === grant.accountId ? previous : null;
+      return this.grantState(grant, snapshot, context, old).kind !== "unused";
+    });
+    return d.grants.length !== before;
+  }
+  readRequests(id) {
+    const observer = this.data.observers.find(o => o.id === id && !o.revoked);
+    if (!observer) return [];
+    const context = this.grantContext(), requests = new Map();
+    for (const grant of this.data.grants) {
+      if (grant.observerId !== id || !grant.emissionId || !observer.accounts.some(a => a.id === grant.accountId && a.enabled)) continue;
+      const state = this.grantState(grant, context.snapshots.get(`${id}:${grant.accountId}`), context);
+      if (state.kind !== "awaiting_read" || !state.notBefore) continue;
+      const previous = requests.get(grant.accountId);
+      if (!previous || state.notBefore < previous.notBefore) requests.set(grant.accountId, { accountId: grant.accountId, notBefore: state.notBefore });
+    }
+    return [...requests.values()];
+  }
   setSnapshots(id, input) {
     if (!Array.isArray(input) || input.length > 200) fail("Lecturas inválidas.");
     const observer = this.data.observers.find(o => o.id === id);
@@ -199,7 +269,10 @@ class SecurityObserver {
       if (!observer.accounts.some(a => a.id === s.accountId)) fail("Cuenta no registrada.");
       if (!Array.isArray(s.sessions) || s.sessions.length > 200 || !s.sessions.every(x => /^[a-f0-9]{64}$/.test(x.key) && typeof x.current === "boolean")) fail("Sesiones inválidas.");
       if (s.sessions.filter(x => x.current).length !== 1 || new Set(s.sessions.map(x => x.key)).size !== s.sessions.length) fail("Lectura incompleta.");
-      return { observerId: id, accountId: s.accountId, capturedAt: utc(s.capturedAt), sessions: s.sessions.map(x => ({ key: x.key, current: x.current, ambiguous: x.ambiguous === true, device: text(x.device, 100) })) };
+      const capturedAt = utc(s.capturedAt), refreshedAt = s.refreshedAt ? utc(s.refreshedAt) : null;
+      if (refreshedAt && Date.parse(refreshedAt) > Date.parse(capturedAt)) fail("La recarga no puede ser posterior a la captura.");
+      return { observerId: id, accountId: s.accountId, capturedAt, refreshedAt,
+        sessions: s.sessions.map(x => ({ key: x.key, current: x.current, ambiguous: x.ambiguous === true, device: text(x.device, 100) })) };
     });
     this.change(d => { for (const s of normalized) {
       const old = d.snapshots.find(x => x.observerId === id && x.accountId === s.accountId);
@@ -210,21 +283,7 @@ class SecurityObserver {
         Date.parse(s.capturedAt) >= Date.parse(c.lastDetectedAt)).map(c => c.type));
       d.technicalConditions = d.technicalConditions.filter(c => c.observerId !== id || c.accountId !== s.accountId || !recoveredTypes.has(c.type));
       d.notices = d.notices.filter(n => n.state !== "pending" || n.observerId !== id || n.accountId !== s.accountId || !recoveredTypes.has(n.technicalType));
-      // A timer cannot prove a code was unused. Keep its slot until a later
-      // reading has either identified the session or confirmed it is absent.
-      d.grants = d.grants.filter(g => {
-        if (g.observerId !== id || g.accountId !== s.accountId || !g.emissionId) return true;
-        const relatedKeys = new Set(d.events.filter(e => e.observerId === id && e.accountId === s.accountId &&
-          e.match?.candidates?.some(c => c.emissionId === g.emissionId)).map(e => e.sessionKey));
-        if (s.sessions.some(session => !session.current && relatedKeys.has(session.key))) return true;
-        const departed = old?.sessions.some(session => !session.current && relatedKeys.has(session.key));
-        if (!departed && Date.parse(s.capturedAt) < (Date.parse(g.expiresAt) || g.until)) return true;
-        return s.sessions.some(session => {
-          if (session.current) return false;
-          const events = d.events.filter(e => e.observerId === id && e.accountId === s.accountId && e.sessionKey === session.key);
-          return !(g.baselineKeys || []).includes(session.key) && !events.some(e => e.match?.memberId);
-        });
-      });
+      this.reconcileGrants(d, old);
       for (const job of d.revocations.filter(j=>j.observerId===id && j.accountId===s.accountId && j.state==="executing")) {
         if (job.reason === "blocked_device") {
           if (Date.parse(s.capturedAt) <= job.claimedAt) continue;
@@ -253,6 +312,9 @@ class SecurityObserver {
   }
   reserveSession(ownerId, { command, memberId, maxSessions = 1 }) {
     if (ownerId !== "owner") return { allowed: true };
+    const initialContext = this.grantContext();
+    if (this.data.grants.some(g => g.emissionId && this.grantState(g, initialContext.snapshots.get(`${g.observerId}:${g.accountId}`), initialContext).kind === "unused"))
+      this.change(d => this.reconcileGrants(d));
     const accounts = this.data.observers.filter(o => !o.revoked).flatMap(o => o.accounts.filter(a => a.enabled && a.command === command).map(a => ({ ...a, observerId: o.id })));
     if (!accounts.length) return { allowed: true };
     const unavailable = { allowed: false, message: "El observador todavía no puede confirmar tus sesiones. Espera un momento o comunícate con el administrador." };
@@ -261,14 +323,19 @@ class SecurityObserver {
     if (this.getMembership(command,memberId)?.expired) return {allowed:false,message:"El periodo de acceso de tu registro ya venció. Renueva para volver a solicitar el código."};
     const snapshot = this.data.snapshots.find(s => s.observerId === account.observerId && s.accountId === account.id);
     if (!snapshot || this.now() - Date.parse(snapshot.capturedAt) > 300000) return unavailable;
-    const active = snapshot.sessions.filter(s => !s.current).map(s => this.data.events.find(e => e.observerId === account.observerId && e.accountId === account.id && e.sessionKey === s.key && e.match?.memberId === memberId)).filter(Boolean);
-    const matched = new Set(active.flatMap(e => e.match.candidates.map(c => c.emissionId)));
+    const active = snapshot.sessions.filter(s => !s.current && !s.ambiguous).map(s => this.data.events.find(e => e.observerId === account.observerId &&
+      e.accountId === account.id && e.sessionKey === s.key && e.match?.memberId === memberId && this.correlation(e, account).memberId === memberId)).filter(Boolean);
+    const context = this.grantContext();
     const pending = this.data.grants.filter(g => g.command === command && g.memberId === memberId &&
       (!g.observerId || g.observerId === account.observerId && g.accountId === account.id) &&
-      (g.emissionId || g.until > this.now()) && !matched.has(g.emissionId));
+      (g.emissionId || g.until > this.now()) && (!g.emissionId || this.grantState(g, snapshot, context).kind !== "associated"));
     const limit = Number.isInteger(maxSessions) && maxSessions >= 1 && maxSessions <= 20 ? maxSessions : 1;
     if (active.length >= limit) return { allowed: false, message: limit === 1 ? "Ya tienes un dispositivo conectado a la cuenta. Cierra esa sesión antes de solicitar otro código, o pide al administrador ampliar tu límite." : `Ya tienes ${active.length} sesiones conectadas y tu límite es ${limit}. Cierra una sesión antes de solicitar otro código.` };
-    if (active.length + pending.length >= limit) return { allowed: false, message: "Estoy comprobando el acceso del último código enviado. Espera a que el observador actualice tus sesiones." };
+    if (active.length + pending.length >= limit) {
+      const review = pending.some(g => g.emissionId && ["review", "unconfirmed"].includes(this.grantState(g, snapshot, context).kind));
+      if (review) return { allowed: false, reason: "session_review_required", message: "El observador encontró una sesión que podría coincidir con el último código, pero no pudo confirmar a quién pertenece. Pide al administrador revisar este acceso antes de solicitar otro código." };
+      return { allowed: false, reason: "awaiting_session_read", message: "Estoy comprobando el acceso del último código enviado. Espera a que el observador actualice tus sesiones." };
+    }
     const grantId = crypto.randomUUID();
     this.change(d => {
       d.grants = d.grants.filter(g => g.emissionId || g.until > this.now());
@@ -374,7 +441,7 @@ class SecurityObserver {
         memberName: text(event.memberName, 100),
         whatsappPhone: /^\d{8,15}$/.test(String(event.whatsappPhone || "").replace(/^\+/, "")) ? String(event.whatsappPhone).replace(/^\+/, "") : null });
       const grant = d.grants.find(g => g.id === event.grantId);
-      if (grant) { grant.emissionId = emissionId; grant.expiresAt = d.emissions[d.emissions.length - 1].expiresAt; }
+      if (grant) { grant.emissionId = emissionId; grant.sentAt = d.emissions[d.emissions.length - 1].sentAt; grant.expiresAt = d.emissions[d.emissions.length - 1].expiresAt; }
       if (d.emissions.length > 100000) d.emissions.splice(0, d.emissions.length - 100000);
       const emission = d.emissions.find(e => e.id === emissionId);
       for (const stored of d.events) {
@@ -391,6 +458,7 @@ class SecurityObserver {
           this.audit(d, "session_association_requires_review", stored.observerId);
         }
       }
+      this.reconcileGrants(d);
     });
   }
   correlation(event, account, d = this.data) {
@@ -401,7 +469,10 @@ class SecurityObserver {
     // together with newly received emissions without forgetting old candidates.
     const evidence = (event.match?.candidates || []).filter(candidate => !d.emissions.some(e => e.id === candidate.emissionId))
       .map(candidate => ({ ...candidate, id: candidate.emissionId, command }));
-    return correlateSession(event, { ...account, command }, evidence.length ? [...d.emissions, ...evidence] : d.emissions, floor);
+    const firstObservedAt = Date.parse(event.detectedAt);
+    const emissions = (evidence.length ? [...d.emissions, ...evidence] : d.emissions)
+      .filter(emission => !Number.isFinite(firstObservedAt) || !(Date.parse(emission.sentAt) > firstObservedAt));
+    return correlateSession(event, { ...account, command }, emissions, floor);
   }
   events(id, input) {
     if (!Array.isArray(input) || input.length > 100) fail("Envía hasta 100 eventos por lote.");
@@ -450,6 +521,7 @@ class SecurityObserver {
           ].join("\n"), e.id);
         }
       }
+      this.reconcileGrants(d);
       this.queueTechnicalNotices(d);
       return { accepted };
     });
@@ -524,6 +596,7 @@ class SecurityObserver {
     });
     router.put("/accounts", device, (req, res) => res.json(this.setAccounts(req.observer.id, req.body.accounts)));
     router.put("/snapshots", device, (req, res) => res.json(this.setSnapshots(req.observer.id, req.body.snapshots)));
+    router.get("/read-requests", device, (req, res) => res.json({ requests: this.readRequests(req.observer.id) }));
     router.patch("/preferences", device, (req, res) => {
       if (typeof req.body.notifications !== "boolean") return res.status(400).json({ error: "Preferencia inválida." });
       this.change(d => { d.observers.find(o => o.id === req.observer.id).notifications = req.body.notifications; });

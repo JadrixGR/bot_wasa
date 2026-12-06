@@ -1,5 +1,5 @@
 GPT SECURITY OBSERVER — INSTALACIÓN EN LA PC DE USO CONTINUO
-Versión del instalador: 1.0.0
+Versión del instalador: 1.0.1
 
 QUÉ NECESITAS
 Windows de 64 bits (Windows 10 u 11), Google Chrome instalado, conexión a Internet
@@ -8,7 +8,7 @@ no necesitas Python, pip ni una extensión de Chrome.
 
 INSTALAR
 1. Copia el instalador a la nueva PC. Si recibiste un ZIP, extráelo primero.
-2. Abre GPT-Security-Observer-Instalador-1.0.0.exe y pulsa Instalar.
+2. Abre GPT-Security-Observer-Instalador-1.0.1.exe y pulsa Instalar.
 3. Se instalará en:
    %LOCALAPPDATA%\Programs\GPT Security Observer
    Encontrarás un acceso directo en el escritorio y en el menú Inicio.
@@ -65,6 +65,15 @@ Si el cliente pide el código o tú usas /gpt1 en su chat, el envío se asocia a
 mismo miembro y respeta su límite. La relación entre una sesión visible y el
 envío del código es una coincidencia probable por horario, no una prueba de
 identidad. Las coincidencias ambiguas requieren revisión.
+
+Si el código vence sin que el miembro acceda, el observador hace una lectura
+adicional y libera el cupo al confirmar que no apareció una sesión compatible.
+Esta comprobación no espera la consulta habitual de dos minutos: se solicita al
+vencimiento exacto y necesita unos segundos para actualizar y leer la lista.
+Requiere que la PC esté observando y conectada. Si hay una coincidencia ambigua
+o no se puede leer la cuenta, el bot lo informa; no supone que el código quedó
+sin usar únicamente porque pasó el tiempo. Se mantienen los límites de uno,
+dos o más dispositivos configurados para cada miembro.
 
 BLOQUEOS DE DISPOSITIVOS
 Los modelos CRT-LX3 y 23100RN82L están configurados como bloqueados. El bloqueo

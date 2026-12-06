@@ -20,7 +20,7 @@ foreach ($item in $payload) {
 }
 $hashManifest = Join-Path $buildRoot 'payload.sha256'
 [IO.File]::WriteAllLines($hashManifest, $hashLines, (New-Object Text.UTF8Encoding($false)))
-$installer = Join-Path $releaseRoot 'GPT-Security-Observer-Instalador-1.0.0.exe'
+$installer = Join-Path $releaseRoot 'GPT-Security-Observer-Instalador-1.0.1.exe'
 $arguments = @('/nologo','/target:winexe','/platform:x64','/optimize+',('/out:' + $installer),('/win32manifest:' + (Join-Path $installerRoot 'app.manifest')),
     '/reference:System.dll','/reference:System.Core.dll','/reference:System.Drawing.dll','/reference:System.Windows.Forms.dll',
     ('/resource:' + $hashManifest + ',package.hashes'))
@@ -39,7 +39,7 @@ $checksums = @($installerHash + '  ' + [IO.Path]::GetFileName($installer))
 foreach ($item in $payload) { $checksums += ($item.Hash + '  ' + $item.Name) }
 [IO.File]::WriteAllLines($checksumPath, $checksums, (New-Object Text.UTF8Encoding($false)))
 if (-not $SkipZip) {
-    $zipPath = Join-Path $releaseRoot 'GPT-Security-Observer-Windows-x64-1.0.0.zip'
+    $zipPath = Join-Path $releaseRoot 'GPT-Security-Observer-Windows-x64-1.0.1.zip'
     Compress-Archive -LiteralPath $installer,(Join-Path $releaseRoot 'Guia.txt'),$checksumPath -DestinationPath $zipPath -CompressionLevel Optimal -Force
     Write-Output ('ZIP: ' + $zipPath)
 }

@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 from .browser_provider import BrowserProvider
@@ -17,6 +18,7 @@ from .recovery import Recovery
 from .security import InstanceLock
 from .session_revoker import SessionRevoker
 from .background_window import WindowBackground, CHROME_BACKGROUND_ARGUMENTS
+from .repository import utc_now, utc
 
 
 def chrome_executable():
@@ -49,6 +51,100 @@ def enter_gradually(field, value, is_current, pause=time.sleep):
             raise RuntimeError("El formulario cambió durante la entrada")
         field.iface_value.SetValue(value[:length])
         pause(0.12)
+
+
+def document_identity(document):
+    try:
+        identity = tuple(document.element_info.runtime_id)
+        return identity if identity and all(isinstance(part, int) for part in identity) else None
+    except Exception:
+        return None
+
+
+class RequestedSessionRead:
+    """One bounded reload per request, then fresh, stable UI evidence only."""
+    def __init__(self, repo, account_id, can_act, now=time.time):
+        self.repo, self.account_id, self.can_act, self.now = repo, account_id, can_act, now
+        self.active = None
+
+    @staticmethod
+    def timestamp(value):
+        return datetime.fromisoformat(utc(value).replace("Z", "+00:00")).timestamp()
+
+    def reset_candidate(self):
+        state = self.repo.browser_state(self.account_id)
+        self.repo.set_browser_state(self.account_id, {**state, "status": "LEYENDO", "candidate": None})
+
+    def before_read(self, window, document, owned_handles, blocked=False):
+        if not self.can_act():
+            return "wait"
+        if self.active is None:
+            request = self.repo.state("session_read_request_" + self.account_id, {})
+            mark = request.get("notBefore")
+            completed = self.repo.state("session_read_completed_" + self.account_id, "")
+            if not mark or completed and self.timestamp(mark) <= self.timestamp(completed):
+                return "normal"
+            if self.now() < self.timestamp(mark):
+                return "normal"
+            self.active = {"notBefore": mark, "attempts": 0}
+        url = urlsplit(page_url(document))
+        if blocked or window.handle not in owned_handles or url.scheme != "https" or url.netloc != "chatgpt.com" or url.path != "/settings/security" or parse_qs(url.query).get("view") != ["sessions"]:
+            return "wait"
+        progress = self.active
+        identity = document_identity(document)
+        if not identity:
+            return "wait"
+        if progress.get("phase") == "reading":
+            if window.handle != progress["window"]:
+                return "wait"
+            if identity != progress["document"]:
+                self.reset_candidate()
+                progress["document"] = identity
+            return "read"
+        if progress["attempts"]:
+            elapsed = self.now() - progress["started"]
+            if window.handle == progress["window"] and identity != progress["oldDocument"] and elapsed >= 5:
+                progress.update({"phase": "reading", "document": identity})
+                return "read"
+            if progress["attempts"] >= 2:
+                state = self.repo.browser_state(self.account_id)
+                if state.get("status") != "SIN CONFIRMAR":
+                    self.repo.set_browser_state(self.account_id, {**state, "status": "SIN CONFIRMAR", "candidate": None})
+                if elapsed < 120:
+                    return "wait"
+                # A transient accessibility failure must not suspend this
+                # account forever. Retry a bounded pair after a quiet period.
+                progress["attempts"] = 0
+            elif elapsed < 30:
+                return "wait"
+        reloads = [b for b in window.descendants(control_type="Button")
+                   if b.element_info.automation_id == "view_1003" and b.is_enabled()]
+        if len(reloads) != 1 or not self.can_act():
+            return "wait"
+        self.reset_candidate()
+        if not self.can_act():
+            return "wait"
+        started = self.now()
+        progress.update({"window": window.handle, "oldDocument": identity, "started": started,
+                         "refreshedAt": datetime.fromtimestamp(started, timezone.utc).isoformat().replace("+00:00", "Z"),
+                         "attempts": progress["attempts"] + 1, "phase": "waiting"})
+        try:
+            reloads[0].iface_invoke.Invoke()
+        except Exception:
+            return "wait"
+        return "reload"
+
+    def complete(self, state, synchronized):
+        if not self.can_act() or not self.active or self.active.get("phase") != "reading" or not synchronized or state.get("status") != "OBSERVANDO":
+            return False
+        mark = self.active["notBefore"]
+        if self.timestamp(state.get("refreshedAt")) < self.timestamp(mark):
+            return False
+        previous = self.repo.state("session_read_completed_" + self.account_id, "")
+        if not previous or self.timestamp(mark) > self.timestamp(previous):
+            self.repo.set_state("session_read_completed_" + self.account_id, mark)
+        self.active = None
+        return True
 
 
 class NativeBrowsers:
@@ -96,6 +192,8 @@ class NativeBrowsers:
         client_id=state.get("clientId") or str(uuid.uuid4())
         self.repo.set_browser_state(aid,{**state,"clientId":client_id,"status":"ABRIENDO NAVEGADOR"})
         last_poll=0
+        requested_read=RequestedSessionRead(self.repo,aid,lambda:self.revoker.can_act(aid))
+        refreshed_at=state.get("refreshedAt") or state.get("capturedAt") or "1970-01-01T00:00:00Z"
         launch_time=0
         last_navigation=0
         incomplete_since=0
@@ -113,6 +211,7 @@ class NativeBrowsers:
                     if time.monotonic()-launch_time<30:
                         stop.wait(3);continue
                     process=subprocess.Popen([str(chrome_executable()),*CHROME_BACKGROUND_ARGUMENTS,"--user-data-dir="+str(profile),"--force-renderer-accessibility","--no-first-run","--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    refreshed_at=utc_now()
                     launch_time=time.monotonic();window=None;stop.wait(5);continue
                 pids={browser_pid}
                 try:pids.update(p.pid for p in psutil.Process(browser_pid).children(recursive=True))
@@ -163,19 +262,30 @@ class NativeBrowsers:
                     self.diagnostic(aid,"Verificación del sitio pendiente; requiere intervención")
                     self.unavailable(aid,client_id,"unavailable");stop.wait(10);continue
                 if is_sessions:
-                    if time.monotonic()-last_poll>=int(self.repo.config()["poll_seconds"]):
-                        if last_poll:
+                    requested_action=requested_read.before_read(window,doc,{owned.handle for owned in matches})
+                    if requested_action in {"reload","wait"}:
+                        self.diagnostic(aid,"Comprobando las sesiones después de vencer el código")
+                        stop.wait(3);continue
+                    forced=requested_action=="read"
+                    if forced:
+                        refreshed_at=requested_read.active["refreshedAt"]
+                    if forced or time.monotonic()-last_poll>=int(self.repo.config()["poll_seconds"]):
+                        if last_poll and not forced:
                             reload=[b for b in window.descendants(control_type="Button") if b.element_info.automation_id=="view_1003"]
-                            if len(reload)==1:reload[0].iface_invoke.Invoke();stop.wait(5);last_poll=0;continue
+                            if len(reload)==1:
+                                if not self.revoker.can_act(aid):break
+                                refreshed_at=utc_now();reload[0].iface_invoke.Invoke();stop.wait(5);last_poll=0;continue
                         try:
                             rows=parse_sessions(content)
-                            self.provider.ingest({"accountId":aid,"clientId":client_id,"url":SESSION_URL,"rows":rows,"timezone":self.repo.config()["source_timezone"]})
+                            self.provider.ingest({"accountId":aid,"clientId":client_id,"url":SESSION_URL,"rows":rows,"timezone":self.repo.config()["source_timezone"],"refreshedAt":refreshed_at})
                             self.diagnostic(aid,"Lista de sesiones recibida desde Chrome")
                             # Provider requires two stable observations before reporting success.
                             if self.repo.browser_state(aid).get("status")=="OBSERVANDO":
                                 last_poll=time.monotonic()
                                 try:
                                     if self.revoker.check(content_root,aid):last_poll=0
+                                    stable_state=self.repo.browser_state(aid)
+                                    requested_read.complete(stable_state,self.revoker.last_synchronized.get(aid)==stable_state.get("capturedAt"))
                                     self.repo.set_state("revocation_diagnostic_"+aid,"")
                                 except Exception:self.repo.set_state("revocation_diagnostic_"+aid,"No se pudo confirmar la revisión de cierres individuales; se reintentará")
                             incomplete_since=0

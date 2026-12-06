@@ -118,9 +118,10 @@ test("una emisión tardía ambigua no cancela el bloqueo pero elimina la atribuc
   const source = state.now(), session = { key: "b".repeat(64), current: false, device: "CRT-LX3" };
   hub.recordEmission("owner", { command: "/gpt01", memberId: "member001", memberName: "Primero", whatsappPhone: "51911111111",
     sentAt: new Date(source).toISOString(), expiresAt: new Date(source + 30000).toISOString() });
+  state.advance(25000);
   hub.events(id, [{ id: "event001", accountId: "account01", source: "browser", state: "REQUIERE REVISIÓN", eventType: "sesion_nueva",
-    sessionKey: session.key, occurredAt: new Date(source).toISOString(), detectedAt: new Date(source).toISOString() }]);
-  state.advance(61000); state.snapshot([session]);
+    sessionKey: session.key, occurredAt: new Date(source).toISOString(), detectedAt: new Date(state.now()).toISOString() }]);
+  state.advance(36000); state.snapshot([session]);
   const [job] = hub.revocations(id);
   hub.recordEmission("owner", { command: "/gpt01", memberId: "member002", memberName: "Segundo", whatsappPhone: "51922222222",
     sentAt: new Date(source + 20000).toISOString(), expiresAt: new Date(source + 50000).toISOString() });

@@ -59,6 +59,7 @@ class SessionRevoker:
     def __init__(self,repo,should_continue=None):
         self.repo=repo
         self.should_continue=should_continue or (lambda account_id:True)
+        self.last_synchronized = {}
 
     def can_act(self,account_id):
         if self.repo.state("stop",False) or not self.should_continue(account_id):return False
@@ -79,9 +80,11 @@ class SessionRevoker:
             if not accepted:break
         client.request("PUT","snapshots",{"snapshots":[{
             "accountId":account_id,"capturedAt":state["capturedAt"],
+            **({"refreshedAt":state["refreshedAt"]} if state.get("refreshedAt") else {}),
             "sessions":[{"key":row["fingerprint"],"current":row["current"],
                          "ambiguous":row.get("ambiguousIdentity",False),"device":row.get("device","")}
                         for row in state["rows"]]}]})
+        self.last_synchronized[account_id] = state["capturedAt"]
 
     @staticmethod
     def matches_blocked_device(row,job):

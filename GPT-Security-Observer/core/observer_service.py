@@ -1,6 +1,7 @@
 import time
 import threading
-from .repository import Repository, utc_now
+from datetime import datetime
+from .repository import Repository, utc_now, utc
 from .render_client import RenderClient, SyncError
 from .security import Vault, InstanceLock
 
@@ -29,6 +30,43 @@ class ObserverService:
                     return
                 time.sleep(1)
 
+    def poll_read_requests(self):
+        if self.repo.state("stop", False):
+            return
+        credential = self.vault.get("render")
+        if not credential:
+            return
+        client = self.client_factory(self.repo.config(), credential)
+        requests = client.request("GET", "read-requests").get("requests", [])
+        if not isinstance(requests, list) or len(requests) > 1000:
+            raise SyncError("Solicitudes de lectura inválidas")
+        enabled = {a["id"] for a in self.repo.accounts() if a["enabled"]}
+        for item in requests:
+            if not isinstance(item, dict) or item.get("accountId") not in enabled:
+                continue
+            try:
+                not_before = utc(item.get("notBefore"))
+            except (TypeError, ValueError):
+                continue
+            aid = item["accountId"]
+            completed = self.repo.state("session_read_completed_" + aid, "")
+            # Completion has a separate key so finishing A cannot erase a
+            # newly received B, even while this request is in flight.
+            if completed and datetime.fromisoformat(not_before.replace("Z", "+00:00")) <= datetime.fromisoformat(completed.replace("Z", "+00:00")):
+                continue
+            self.repo.set_state("session_read_request_" + aid, {"notBefore": not_before})
+
+    def watch_read_requests(self, stop):
+        while not stop.is_set() and not self.repo.state("stop", False):
+            try:
+                self.poll_read_requests()
+                self.repo.set_state("read_request_error", "")
+            except Exception:
+                # Keep ordinary synchronization and its durable queue running,
+                # including while an older server lacks this optional route.
+                self.repo.set_state("read_request_error", "La comprobación rápida se reintentará")
+            stop.wait(5)
+
     def synchronize(self):
         config = self.repo.config()
         client = self.client_factory(config, self.vault.get("render"))
@@ -49,6 +87,7 @@ class ObserverService:
             state=self.repo.browser_state(account["id"])
             if account["enabled"] and state.get("status")=="OBSERVANDO":
                 snapshots.append({"accountId":account["id"],"capturedAt":state["capturedAt"],
+                                  **({"refreshedAt":state["refreshedAt"]} if state.get("refreshedAt") else {}),
                                   "sessions":[{"key":row["fingerprint"],"current":row["current"],"ambiguous":row.get("ambiguousIdentity",False),"device":row.get("device","")} for row in state["rows"]]})
         client.request("PUT", "snapshots", {"snapshots":snapshots})
         try:
@@ -73,6 +112,9 @@ class ObserverService:
         from .native_browser import NativeBrowsers
         browsers=threading.Thread(target=self.supervise_browsers,args=(NativeBrowsers(self.repo),),daemon=True)
         browsers.start()
+        reads_stop = threading.Event()
+        reads = threading.Thread(target=self.watch_read_requests, args=(reads_stop,), daemon=True)
+        reads.start()
         next_sync, failures = 0, 0
         try:
             while not self.repo.state("stop", False):
@@ -97,6 +139,8 @@ class ObserverService:
                 time.sleep(1)
         finally:
             self.repo.set_state("stop", True)
+            reads_stop.set()
+            reads.join(timeout=5)
             browsers.join(timeout=15)
             try:
                 config = self.repo.config()
