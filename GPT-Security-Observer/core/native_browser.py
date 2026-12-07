@@ -135,6 +135,61 @@ def safe_startup_error(error):
     return kind
 
 
+def payment_notice_target(document):
+    """Find a dismiss action inside a payment notice, never a payment action."""
+    try:
+        url = urlsplit(page_url(document))
+        if url.scheme != "https" or url.netloc != "chatgpt.com" or url.path not in {
+            "/settings/general-settings", "/settings/security"
+        }:
+            return None
+        identity = document_identity(document)
+        if not identity:
+            return None
+        texts = document.descendants(control_type="Text")
+        content = "\n".join(node.window_text() for node in texts)
+        if re.search(r"Verify you are human|Verifique que es un ser humano|Just a moment|Un momento", content + document.window_text(), re.I):
+            return None
+        heading = (r"(?:Please )?Update (?:your )?payment(?: method| details| information)?[.!]?|"
+                   r"Actualiz(?:a|ar) (?:tu |el |la )?(?:m[eé]todo de |informaci[oó]n de )?pago[.!]?|"
+                   r"(?:Your )?payment (?:failed|was unsuccessful|could not be processed)[.!]?|"
+                   r"(?:We (?:couldn't|could not) process your payment)[.!]?|"
+                   r"(?:No (?:pudimos|se pudo) procesar (?:tu|el) pago|Tu pago ha fallado)[.!]?")
+        headings = [node for node in texts if re.fullmatch(heading, node.window_text().strip(), re.I)]
+        if len(headings) != 1:
+            return None
+        ancestors, parent = [], headings[0].parent()
+        for _ in range(12):
+            if document_identity(parent) == identity:
+                break
+            if parent.element_info.control_type in {"Document", "Window"}:
+                return None
+            ancestors.append(parent)
+            parent = parent.parent()
+        else:
+            return None
+        dismiss = r"Close|Dismiss|Not now|Maybe later|Remind me later|Later|Cerrar|Descartar|Ahora no|M[aá]s tarde|Record[aá]rmelo m[aá]s tarde|En otro momento"
+        payment = r"Update (?:your )?payment(?: method| details| information)?|Actualiz(?:a|ar) (?:tu |el |la )?(?:m[eé]todo de |informaci[oó]n de )?pago"
+        for scope in ancestors:
+            scoped_text = "\n".join(node.window_text() for node in scope.descendants(control_type="Text"))
+            # Never climb into the whole settings page, another session dialog,
+            # or a payment form when the notice has no dismiss button.
+            if re.search(r"Active sessions|Sesiones activas|Current session|Sesi[oó]n actual|ChatGPT (?:Web|Android App|iOS App)", scoped_text, re.I) or scope.descendants(control_type="Edit"):
+                return None
+            buttons = scope.descendants(control_type="Button")
+            names = [(button, (button.element_info.name or "").strip()) for button in buttons]
+            if any(not re.fullmatch(f"{dismiss}|{payment}", name, re.I) for _, name in names):
+                return None
+            closers = [button for button, name in names if re.fullmatch(dismiss, name, re.I)]
+            if len(closers) > 1:
+                return None
+            if len(closers) == 1 and any(re.fullmatch(payment, name, re.I) for _, name in names):
+                return closers[0] if closers[0].is_enabled() else None
+    except Exception:
+        return None
+    return None
+
+
 class RequestedSessionRead:
     """One bounded reload per request, then fresh, stable UI evidence only."""
     def __init__(self, repo, account_id, can_act, now=time.time):
@@ -229,6 +284,7 @@ class NativeBrowsers:
         self.recovery=Recovery(repo)
         self.revoker=SessionRevoker(repo,should_continue=self.worker_active)
         self.expired_login_attempts={}
+        self.payment_dismiss_attempts={}
 
     def worker_active(self,account_id):
         worker=self.workers.get(account_id)
@@ -355,6 +411,12 @@ class NativeBrowsers:
                     self.unavailable(aid,client_id,"signed_out")
                     last_poll=0
                     stop.wait(3);continue
+                if self.dismiss_payment_notice(doc,url,aid):
+                    # The pre-dismiss tree cannot prove which sessions remain.
+                    # Let the next pass read the exposed list, then reload it.
+                    self.unavailable(aid,client_id,"unavailable")
+                    last_poll=0
+                    stop.wait(3);continue
                 if is_sessions:
                     requested_action=requested_read.before_read(window,doc,{owned.handle for owned in matches})
                     if requested_action in {"reload","wait"}:
@@ -455,6 +517,28 @@ class NativeBrowsers:
             self.diagnostic(aid,"Sesión vencida; abriendo el inicio de sesión oficial")
         except Exception:
             self.diagnostic(aid,"No se pudo abrir el acceso; se reintentará")
+        return True
+
+    def dismiss_payment_notice(self,doc,url,aid):
+        target=payment_notice_target(doc)
+        if target is None:return False
+        if not self.revoker.can_act(aid):return True
+        now=time.monotonic()
+        previous=self.payment_dismiss_attempts.get(aid)
+        if previous is not None and now-previous<30:return True
+        identity=document_identity(doc)
+        target_identity=document_identity(target)
+        if not identity or not target_identity:return True
+        latest=payment_notice_target(doc)
+        if (latest is None or document_identity(doc)!=identity or document_identity(latest)!=target_identity
+            or page_url(doc)!=url.geturl() or not self.revoker.can_act(aid)):
+            return True
+        self.payment_dismiss_attempts[aid]=now
+        try:
+            latest.iface_invoke.Invoke()
+            self.diagnostic(aid,"Aviso de pago descartado; comprobando la lectura de sesiones")
+        except Exception:
+            self.diagnostic(aid,"No se pudo descartar el aviso de pago; se reintentará")
         return True
 
     def login_step(self,doc,url,content,aid,client_id):
