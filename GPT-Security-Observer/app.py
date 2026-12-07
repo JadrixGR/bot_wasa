@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
@@ -50,6 +51,12 @@ class App(ctk.CTk):
         self.tray = None
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.show(self.page)
+        self.after(5000,self.refresh_status)
+
+    def refresh_status(self):
+        if self.page in {"Panel principal","Monitor de seguridad"} and self.winfo_viewable():
+            self.show(self.page)
+        self.after(5000,self.refresh_status)
 
     def button(self, parent, text, command):
         b = ctk.CTkButton(parent, text=text, command=command, fg_color="#7356d9", hover_color="#8669eb")
@@ -89,7 +96,15 @@ class App(ctk.CTk):
 
     def dashboard(self):
         alive = time.time() - self.repo.state("worker_seen", 0) < 20
-        self.line(self.main, "Observador: " + ("EN EJECUCIÓN" if alive else "DETENIDO") + "     ·     Render: " + self.repo.state("connection", "SIN CONFIGURAR"), False)
+        connection = self.repo.state("connection", "SIN CONFIGURAR")
+        if connection == "CONECTADO":
+            try:
+                age = time.time() - datetime.fromisoformat(self.repo.state("last_sync", "").replace("Z", "+00:00")).timestamp()
+            except (ValueError, TypeError):
+                age = float("inf")
+            if not alive or not 0 <= age < 180:
+                connection = "SIN CONFIRMACIÓN RECIENTE"
+        self.line(self.main, "Observador: " + ("EN EJECUCIÓN" if alive else "DETENIDO") + "     ·     Render: " + connection, False)
         accounts, events = self.repo.accounts(), self.repo.events()
         self.line(self.main, f"{len(accounts)} cuentas registradas   ·   {sum(bool(a['enabled']) for a in accounts)} habilitadas   ·   {self.repo.stats()['pending']} eventos pendientes")
         self.line(self.main, "Última sincronización: " + str(self.repo.state("last_sync", "Sin sincronizar")))
@@ -277,7 +292,7 @@ class App(ctk.CTk):
             values={k:e.get() for k,e in entries.items()};entries["password"].delete(0,"end");status.configure(text="Conectando…")
             def work():
                 try:
-                    credential=RenderClient.register(**values)
+                    credential=RenderClient.register(**values,observer_id=self.repo.config().get("observer_id"))
                     catalog=credential.pop("catalog",[])
                     for account in self.repo.accounts():
                         matching=[item for item in catalog if item.get("email","").casefold()==account["email"].casefold() and account["email"]]

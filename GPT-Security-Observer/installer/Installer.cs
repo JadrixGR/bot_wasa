@@ -12,8 +12,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("GPT Security Observer Installer")]
 [assembly: AssemblyProduct("GPT Security Observer")]
-[assembly: AssemblyVersion("1.0.7.0")]
-[assembly: AssemblyFileVersion("1.0.7.0")]
+[assembly: AssemblyVersion("1.0.8.0")]
+[assembly: AssemblyFileVersion("1.0.8.0")]
 
 namespace GptSecurityObserverInstaller
 {
@@ -27,7 +27,7 @@ namespace GptSecurityObserverInstaller
     internal static class Package
     {
         internal const string Product = "GPT Security Observer";
-        internal const string Version = "1.0.7";
+        internal const string Version = "1.0.8";
         internal static readonly string[] FileNames = { "Administrador.exe", "Observador.exe", "Guia.txt" };
 
         internal static string InstallDirectory

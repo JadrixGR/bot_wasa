@@ -70,11 +70,12 @@ class ObserverService:
     def synchronize(self):
         config = self.repo.config()
         client = self.client_factory(config, self.vault.get("render"))
+        # A failed event/preferences upload must not hide a reachable PC.
+        client.request("POST", "heartbeat", {"running": True})
         accounts = [{**{k: a[k] for k in ["id", "alias", "service", "command"]},
                      "enabled": bool(a["enabled"]) and not bool(a["deleted"])} for a in self.repo.accounts(True)]
         client.request("PUT", "accounts", {"accounts": accounts})
         client.request("PATCH", "preferences", {"notifications": bool(config["notifications"])})
-        client.request("POST", "heartbeat", {"running": True})
         pending = self.repo.events(100, pending=True)
         if pending:
             result = client.request("POST", "events", {"events": pending})
@@ -133,7 +134,7 @@ class ObserverService:
                         if failures == 1:
                             self.repo.log("La sincronización falló; se conserva la cola para reintentar")
                     config = self.repo.config()
-                    delay = min(300, 5 * 2 ** min(failures, int(config["retries"]))) if failures else int(config["heartbeat_seconds"])
+                    delay = min(60, 5 * 2 ** min(failures, int(config["retries"]))) if failures else int(config["heartbeat_seconds"])
                     next_sync = time.time() + delay
                     self.repo.set_state("next_sync", next_sync)
                 time.sleep(1)

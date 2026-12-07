@@ -758,6 +758,12 @@ class SecurityObserver {
     router.get("/policies", (_req, res) => res.json(this.policies()));
     router.put("/policies", admin, (req, res) => res.json(this.setPolicies(req.body)));
     router.post("/register", admin, (req, res) => res.status(201).json(this.register(req.body.name)));
+    router.post("/repair-registration", admin, (req, res) => {
+      const { registrationPlan, restoreRegistration } = require("./observer-registration");
+      const { sourceId, targetId, expectedPlan } = req.body;
+      res.json(expectedPlan ? restoreRegistration(this,sourceId,targetId,expectedPlan)
+        : registrationPlan(this,sourceId,targetId));
+    });
     router.post("/:id/rotate", admin, (req, res) => res.json(this.credentials(req.params.id, false)));
     router.post("/:id/revoke", admin, (req, res) => res.json(this.credentials(req.params.id, true)));
     router.patch("/:id/notifications", admin, (req, res) => {

@@ -4,7 +4,7 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.7.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.8.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
@@ -33,6 +33,10 @@ Las credenciales están cifradas con DPAPI del usuario de Windows fuera del repo
 Una lectura fallida o una sesión del observador cerrada no se interpreta como cierre de las sesiones de los clientes. La sesión actual del observador se diferencia de las demás.
 
 ## Integración con Render
+
+Desde 1.0.8, volver a vincular esta PC rota su credencial existente y conserva su identificador; si falla, no crea una segunda vinculación. El panel actualiza el estado cada cinco segundos y deja de mostrar una conexión confirmada si el proceso se detuvo o la sincronización tiene más de tres minutos. La señal de disponibilidad precede a los demás envíos y los reintentos de sincronización tienen un máximo de 60 segundos de espera.
+
+Para registros duplicados de una misma instalación, el propietario puede abrir `/observer-repair.html`. La reparación exige los mismos identificadores de cuentas, el origen inactivo y lecturas recientes del destino; conserva asociaciones, reservas, historial y pruebas de relevos anteriores. Guarda una copia previa en `backups/observer-registration-*.json`, revoca la credencial anterior y mantiene la actual. No combina PCs distintas por coincidir sus comandos.
 
 El backend de este repositorio incorpora `/api/observer`. En **Conexión con Render**, usa el usuario propietario del panel para registrar la PC. Esa contraseña se usa durante el registro; el programa conserva solamente un token exclusivo cifrado. No hay integración con Gmail porque el propietario no dispone de acceso a ese correo.
 
