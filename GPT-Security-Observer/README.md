@@ -4,7 +4,7 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.9.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.10.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
@@ -33,6 +33,8 @@ Las credenciales están cifradas con DPAPI del usuario de Windows fuera del repo
 La versión 1.0.9 reconoce también el aviso **Review payment method / Plus plan failed to renew**, aunque incluya **Add new**, opciones de tarjeta y **Pay now**. Exige un único cierre con nombre accesible dentro del mismo aviso, el texto de renovación fallida y la acción de pago como contexto; nunca invoca acciones de facturación. Revalida documento, dominio, botón y cuenta antes de cerrar y admite que el aviso reaparezca tras una recarga. Si reconoce el aviso pero falta un cierre seguro, no publica la lista tapada como una lectura reciente. La lectura se recupera mediante las comprobaciones estables habituales. Cerrar el aviso no renueva la suscripción ni resuelve el pago pendiente.
 
 Una lectura fallida o una sesión del observador cerrada no se interpreta como cierre de las sesiones de los clientes. La sesión actual del observador se diferencia de las demás.
+
+La versión 1.0.10 corrige un fallo de empaquetado de 1.0.9: el ejecutable conservaba una variante anterior de `payment_notice_target` que rechazaba el tipo accesible `Window`, aunque las fuentes ya admitían diálogos dentro del documento oficial. Se reconstruye con `PyInstaller --clean`. Antes de generar cada instalador, `scripts/verify_worker.py` compara el código de todos los módulos propios incluidos en `Observador.exe` con las fuentes actuales y rechaza diferencias, incluidas las funciones anidadas. Las pruebas del aviso de pago también se ejecutan contra el módulo extraído del ejecutable de distribución.
 
 ## Integración con Render
 
