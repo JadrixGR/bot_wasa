@@ -1,5 +1,5 @@
 GPT SECURITY OBSERVER — INSTALACIÓN EN LA PC DE USO CONTINUO
-Versión del instalador: 1.0.8
+Versión del instalador: 1.0.9
 
 QUÉ NECESITAS
 Windows de 64 bits (Windows 10 u 11), Google Chrome instalado, conexión a Internet
@@ -8,7 +8,7 @@ no necesitas Python, pip ni una extensión de Chrome.
 
 INSTALAR
 1. Copia el instalador a la nueva PC. Si recibiste un ZIP, extráelo primero.
-2. Abre GPT-Security-Observer-Instalador-1.0.8.exe y pulsa Instalar.
+2. Abre GPT-Security-Observer-Instalador-1.0.9.exe y pulsa Instalar.
 3. Se instalará en:
    %LOCALAPPDATA%\Programs\GPT Security Observer
    Encontrarás un acceso directo en el escritorio y en el menú Inicio.
@@ -133,6 +133,10 @@ de la excepción ni credenciales. Ese texto permite identificar el problema de
 la PC; la lectura de sesiones debe volver a OBSERVANDO para confirmar que funciona.
 
 ACTUALIZAR O VOLVER A INSTALAR
+La versión 1.0.9 reconoce la ventana "Review payment method" que indica que el
+plan Plus no se renovó. Cierra únicamente su botón de cierre identificado;
+jamás pulsa "Pay now", "Add new" ni opciones de tarjeta. Si no puede identificar
+el cierre, marca la lectura como pendiente en lugar de leer detrás del aviso.
 La versión 1.0.8 reutiliza la vinculación de esta PC al volver a conectarla con
 Render. Conserva el historial y evita duplicar las cuentas. Actualiza el estado
 del panel automáticamente y reintenta la comunicación en un máximo de 60 segundos.

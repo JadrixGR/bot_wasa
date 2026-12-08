@@ -135,8 +135,17 @@ def safe_startup_error(error):
     return kind
 
 
-def payment_notice_target(document):
-    """Find a dismiss action inside a payment notice, never a payment action."""
+PAYMENT_REVIEW_HEADING = r"Review (?:your )?payment method[.!]?|Revis(?:a|ar) (?:tu |el )?m[eé]todo de pago[.!]?"
+PAYMENT_NOTICE_HEADING = (r"(?:Please )?Update (?:your )?payment(?: method| details| information)?[.!]?|"
+                          r"Actualiz(?:a|ar) (?:tu |el |la )?(?:m[eé]todo de |informaci[oó]n de )?pago[.!]?|"
+                          r"(?:Your )?payment (?:failed|was unsuccessful|could not be processed)[.!]?|"
+                          r"(?:We (?:couldn't|could not) process your payment)[.!]?|"
+                          r"(?:No (?:pudimos|se pudo) procesar (?:tu|el) pago|Tu pago ha fallado)[.!]?|"
+                          + PAYMENT_REVIEW_HEADING)
+
+
+def payment_notice_heading(document):
+    """Recognize the notice independently of whether a safe close is available."""
     try:
         url = urlsplit(page_url(document))
         if url.scheme != "https" or url.netloc != "chatgpt.com" or url.path not in {
@@ -150,25 +159,31 @@ def payment_notice_target(document):
         content = "\n".join(node.window_text() for node in texts)
         if re.search(r"Verify you are human|Verifique que es un ser humano|Just a moment|Un momento", content + document.window_text(), re.I):
             return None
-        heading = (r"(?:Please )?Update (?:your )?payment(?: method| details| information)?[.!]?|"
-                   r"Actualiz(?:a|ar) (?:tu |el |la )?(?:m[eé]todo de |informaci[oó]n de )?pago[.!]?|"
-                   r"(?:Your )?payment (?:failed|was unsuccessful|could not be processed)[.!]?|"
-                   r"(?:We (?:couldn't|could not) process your payment)[.!]?|"
-                   r"(?:No (?:pudimos|se pudo) procesar (?:tu|el) pago|Tu pago ha fallado)[.!]?")
-        headings = [node for node in texts if re.fullmatch(heading, node.window_text().strip(), re.I)]
-        if len(headings) != 1:
+        headings = [node for node in texts if re.fullmatch(PAYMENT_NOTICE_HEADING, node.window_text().strip(), re.I)]
+        return headings[0] if len(headings) == 1 else None
+    except Exception:
+        return None
+
+
+def payment_notice_target(document):
+    """Find a named dismiss action within the notice, never a payment action."""
+    try:
+        title = payment_notice_heading(document)
+        if title is None:
             return None
-        ancestors, parent = [], headings[0].parent()
+        identity = document_identity(document)
+        review = bool(re.fullmatch(PAYMENT_REVIEW_HEADING, title.window_text().strip(), re.I))
+        ancestors, parent = [], title.parent()
         for _ in range(12):
             if document_identity(parent) == identity:
                 break
-            if parent.element_info.control_type in {"Document", "Window"}:
+            if parent.element_info.control_type == "Document":
                 return None
             ancestors.append(parent)
             parent = parent.parent()
         else:
             return None
-        dismiss = r"Close|Dismiss|Not now|Maybe later|Remind me later|Later|Cerrar|Descartar|Ahora no|M[aá]s tarde|Record[aá]rmelo m[aá]s tarde|En otro momento"
+        dismiss = r"Close(?: dialog| modal)?|Dismiss|Not now|Maybe later|Remind me later|Later|Cerrar(?: di[aá]logo| ventana)?|Descartar|Ahora no|M[aá]s tarde|Record[aá]rmelo m[aá]s tarde|En otro momento"
         payment = r"Update (?:your )?payment(?: method| details| information)?|Actualiz(?:a|ar) (?:tu |el |la )?(?:m[eé]todo de |informaci[oó]n de )?pago"
         for scope in ancestors:
             scoped_text = "\n".join(node.window_text() for node in scope.descendants(control_type="Text"))
@@ -178,10 +193,19 @@ def payment_notice_target(document):
                 return None
             buttons = scope.descendants(control_type="Button")
             names = [(button, (button.element_info.name or "").strip()) for button in buttons]
-            if any(not re.fullmatch(f"{dismiss}|{payment}", name, re.I) for _, name in names):
-                return None
             closers = [button for button, name in names if re.fullmatch(dismiss, name, re.I)]
             if len(closers) > 1:
+                return None
+            if review:
+                # The renewal modal contains Add new, card options and Pay now.
+                # They establish context only; none can be the target. Require
+                # the failure notice and payment button in this same ancestor.
+                failure = re.search(r"Plus plan failed to renew|(?:No se pudo|No pudimos) renovar (?:el |tu )?plan Plus", scoped_text, re.I)
+                pay = any(re.fullmatch(r"Pay now|Pagar ahora", name, re.I) for _, name in names)
+                if len(closers) == 1 and failure and pay:
+                    return closers[0] if closers[0].is_enabled() else None
+                continue
+            if any(not re.fullmatch(f"{dismiss}|{payment}", name, re.I) for _, name in names):
                 return None
             if len(closers) == 1 and any(re.fullmatch(payment, name, re.I) for _, name in names):
                 return closers[0] if closers[0].is_enabled() else None
@@ -521,7 +545,11 @@ class NativeBrowsers:
 
     def dismiss_payment_notice(self,doc,url,aid):
         target=payment_notice_target(doc)
-        if target is None:return False
+        if target is None:
+            if payment_notice_heading(doc) is None:return False
+            # The covered tree must not be published as a fresh session list.
+            self.diagnostic(aid,"Aviso de pago pendiente: no se identificó un botón de cierre seguro")
+            return True
         if not self.revoker.can_act(aid):return True
         now=time.monotonic()
         previous=self.payment_dismiss_attempts.get(aid)

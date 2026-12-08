@@ -4,7 +4,7 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.8.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.9.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
@@ -29,6 +29,8 @@ La versión 1.0.6 reconoce el aviso oficial de sesión vencida sobre la página 
 La versión 1.0.7 descarta avisos de actualización de pago en la pantalla oficial de configuración cuando reconoce un único botón «Cerrar», «Ahora no» o «Más tarde» (también en inglés). Solo pulsa esa opción dentro del aviso, comprueba que el documento y el botón no hayan cambiado y vuelve a leer las sesiones. No pulsa acciones de pago ni completa formularios de facturación; si no encuentra una opción inequívoca, conserva el bloqueo de lectura y requiere revisión.
 
 Las credenciales están cifradas con DPAPI del usuario de Windows fuera del repositorio, en `%LOCALAPPDATA%/GPT Security Observer`. No se sincronizan con Render, GitHub ni WhatsApp. Los datos de sesión permanecen en el perfil del navegador; el programa no exporta cookies ni tokens. La actualización del alcance para permitir credenciales locales fue solicitada expresamente por el propietario.
+
+La versión 1.0.9 reconoce también el aviso **Review payment method / Plus plan failed to renew**, aunque incluya **Add new**, opciones de tarjeta y **Pay now**. Exige un único cierre con nombre accesible dentro del mismo aviso, el texto de renovación fallida y la acción de pago como contexto; nunca invoca acciones de facturación. Revalida documento, dominio, botón y cuenta antes de cerrar y admite que el aviso reaparezca tras una recarga. Si reconoce el aviso pero falta un cierre seguro, no publica la lista tapada como una lectura reciente. La lectura se recupera mediante las comprobaciones estables habituales. Cerrar el aviso no renueva la suscripción ni resuelve el pago pendiente.
 
 Una lectura fallida o una sesión del observador cerrada no se interpreta como cierre de las sesiones de los clientes. La sesión actual del observador se diferencia de las demás.
 
