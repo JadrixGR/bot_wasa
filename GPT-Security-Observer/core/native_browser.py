@@ -136,6 +136,8 @@ def safe_startup_error(error):
 
 
 PAYMENT_REVIEW_HEADING = r"Review (?:your )?payment method[.!]?|Revis(?:a|ar) (?:tu |el )?m[eé]todo de pago[.!]?"
+PAYMENT_RENEWAL_HEADING = r"Plus plan failed to renew[.!]?|(?:No se pudo|No pudimos) renovar (?:el |tu )?plan Plus[.!]?"
+PAYMENT_DECLINED_BODY = r"(?:Your )?renewal payment (?:was|has been) declined|(?:El |Tu )?pago de renovaci[oó]n (?:fue|ha sido) rechazado"
 PAYMENT_NOTICE_HEADING = (r"(?:Please )?Update (?:your )?payment(?: method| details| information)?[.!]?|"
                           r"Actualiz(?:a|ar) (?:tu |el |la )?(?:m[eé]todo de |informaci[oó]n de )?pago[.!]?|"
                           r"(?:Your )?payment (?:failed|was unsuccessful|could not be processed)[.!]?|"
@@ -160,6 +162,11 @@ def payment_notice_heading(document):
         if re.search(r"Verify you are human|Verifique que es un ser humano|Just a moment|Un momento", content + document.window_text(), re.I):
             return None
         headings = [node for node in texts if re.fullmatch(PAYMENT_NOTICE_HEADING, node.window_text().strip(), re.I)]
+        # The review modal also contains "Plus plan failed to renew" as a
+        # subtitle. Prefer its outer title; only use the failure title when
+        # there is no review/update title. This handles both observed layouts.
+        if not headings:
+            headings = [node for node in texts if re.fullmatch(PAYMENT_RENEWAL_HEADING, node.window_text().strip(), re.I)]
         return headings[0] if len(headings) == 1 else None
     except Exception:
         return None
@@ -173,6 +180,7 @@ def payment_notice_target(document):
             return None
         identity = document_identity(document)
         review = bool(re.fullmatch(PAYMENT_REVIEW_HEADING, title.window_text().strip(), re.I))
+        declined = bool(re.fullmatch(PAYMENT_RENEWAL_HEADING, title.window_text().strip(), re.I))
         ancestors, parent = [], title.parent()
         for _ in range(12):
             if document_identity(parent) == identity:
@@ -196,13 +204,14 @@ def payment_notice_target(document):
             closers = [button for button, name in names if re.fullmatch(dismiss, name, re.I)]
             if len(closers) > 1:
                 return None
-            if review:
-                # The renewal modal contains Add new, card options and Pay now.
-                # They establish context only; none can be the target. Require
-                # the failure notice and payment button in this same ancestor.
-                failure = re.search(r"Plus plan failed to renew|(?:No se pudo|No pudimos) renovar (?:el |tu )?plan Plus", scoped_text, re.I)
-                pay = any(re.fullmatch(r"Pay now|Pagar ahora", name, re.I) for _, name in names)
-                if len(closers) == 1 and failure and pay:
+            if review or declined:
+                # Payment buttons vary (Pay now/Add new or Try again/Change).
+                # Identify the notice by its title + failure explanation, and
+                # select only its explicit close. No billing action is invoked
+                # or required just to dismiss the warning.
+                context = PAYMENT_RENEWAL_HEADING if review else PAYMENT_DECLINED_BODY
+                failure = re.search(context, " ".join(scoped_text.split()), re.I)
+                if len(closers) == 1 and failure:
                     return closers[0] if closers[0].is_enabled() else None
                 continue
             if any(not re.fullmatch(f"{dismiss}|{payment}", name, re.I) for _, name in names):
@@ -546,25 +555,31 @@ class NativeBrowsers:
     def dismiss_payment_notice(self,doc,url,aid):
         target=payment_notice_target(doc)
         if target is None:
-            if payment_notice_heading(doc) is None:return False
+            if payment_notice_heading(doc) is None:
+                self.payment_dismiss_attempts.pop(aid,None)
+                return False
             # The covered tree must not be published as a fresh session list.
             self.diagnostic(aid,"Aviso de pago pendiente: no se identificó un botón de cierre seguro")
             return True
         if not self.revoker.can_act(aid):return True
         now=time.monotonic()
         previous=self.payment_dismiss_attempts.get(aid)
-        if previous is not None and now-previous<30:return True
         identity=document_identity(doc)
         target_identity=document_identity(target)
         if not identity or not target_identity:return True
+        # Throttle only repeated attempts on the same still-open dialog.
+        # A newly rendered dialog, or one appearing after the last disappeared,
+        # must be dismissed on its first observation rather than waiting 30s.
+        if (previous and previous["document"]==identity and previous["target"]==target_identity
+            and now-previous["at"]<30):return True
         latest=payment_notice_target(doc)
         if (latest is None or document_identity(doc)!=identity or document_identity(latest)!=target_identity
             or page_url(doc)!=url.geturl() or not self.revoker.can_act(aid)):
             return True
-        self.payment_dismiss_attempts[aid]=now
+        self.payment_dismiss_attempts[aid]={"document":identity,"target":target_identity,"at":now}
         try:
             latest.iface_invoke.Invoke()
-            self.diagnostic(aid,"Aviso de pago descartado; comprobando la lectura de sesiones")
+            self.diagnostic(aid,"Cierre del aviso de pago solicitado; comprobando que desaparezca")
         except Exception:
             self.diagnostic(aid,"No se pudo descartar el aviso de pago; se reintentará")
         return True

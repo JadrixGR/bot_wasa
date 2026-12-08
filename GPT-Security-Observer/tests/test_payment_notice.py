@@ -1,5 +1,9 @@
+import builtins
+import tempfile
 import unittest
-from unittest.mock import patch
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from core.native_browser import payment_notice_target
@@ -9,6 +13,51 @@ Element = fixtures.Element
 
 
 class PaymentNoticeTests(unittest.TestCase):
+    def declined_fixture(self, spanish=False):
+        document, _, _, _ = self.renewal_fixture()
+        title = "No se pudo renovar el plan Plus" if spanish else "Plus plan failed to renew"
+        body = ("El pago de renovación fue rechazado. Revisa tu método de pago e inténtalo de nuevo."
+                if spanish else "Your renewal payment was declined. Review your payment method and try again to keep your plan active.")
+        dismiss = Element("Button", "Cerrar" if spanish else "Close")
+        change = Element("Button", "Cambiar" if spanish else "Change")
+        retry = Element("Button", "Volver a intentar" if spanish else "Try again")
+        dialog = Element("Window", children=[dismiss, Element("Text", title), Element("Text", body),
+            Element("Group", children=[Element("Text", "Declined"), change,
+                Element("Text", "ChatGPT Plus"), Element("Text", "Tax"), Element("Text", "Total due today")]), retry])
+        document.children[-1] = dialog
+        dialog.owner = document
+        return document, dialog, dismiss, (change, retry)
+
+    def test_declined_renewal_variant_closes_x_without_retrying_or_changing_payment(self):
+        for spanish in (False, True):
+            with self.subTest(spanish=spanish):
+                document, _, dismiss, billing = self.declined_fixture(spanish)
+                self.assertIs(payment_notice_target(document), dismiss)
+                browser = fixtures.ExpiredSessionModalTests().browser()
+                self.assertTrue(browser.dismiss_payment_notice(document, urlsplit(document.iface_value.CurrentValue), "account"))
+                dismiss.iface_invoke.Invoke.assert_called_once()
+                for button in billing: button.iface_invoke.Invoke.assert_not_called()
+
+    def test_declined_variant_requires_own_context_and_close(self):
+        for case in ("outside", "missing_body", "form", "two_close", "disabled", "no_name", "wrong_origin"):
+            with self.subTest(case=case):
+                document, dialog, dismiss, billing = self.declined_fixture()
+                if case == "outside":
+                    dialog.children.remove(dismiss); document.children.append(dismiss); dismiss.owner = document
+                elif case == "missing_body": dialog.children[2].element_info.name = "Confirm your purchase"
+                elif case in {"form", "two_close"}:
+                    extra = Element("Edit", "Card number") if case == "form" else Element("Button", "Close")
+                    dialog.children.append(extra); extra.owner = dialog
+                elif case == "disabled": dismiss.enabled = False
+                elif case == "no_name": dismiss.element_info.name = ""
+                else: document.iface_value.CurrentValue = "https://example.com/settings/security?view=sessions"
+                self.assertIsNone(payment_notice_target(document))
+                browser = fixtures.ExpiredSessionModalTests().browser()
+                blocked = browser.dismiss_payment_notice(document, urlsplit(document.iface_value.CurrentValue), "account")
+                self.assertEqual(blocked, case != "wrong_origin")
+                dismiss.iface_invoke.Invoke.assert_not_called()
+                for button in billing: button.iface_invoke.Invoke.assert_not_called()
+
     def renewal_fixture(self, close="Close"):
         from types import SimpleNamespace
         dismiss = Element("Button", close)
@@ -69,11 +118,98 @@ class PaymentNoticeTests(unittest.TestCase):
         document.children.append(dialog)
         with patch("core.native_browser.time.monotonic", return_value=110):
             self.assertTrue(browser.dismiss_payment_notice(document,url,"account"))
-        dismiss.iface_invoke.Invoke.assert_called_once()
-        with patch("core.native_browser.time.monotonic", return_value=131):
+        self.assertEqual(dismiss.iface_invoke.Invoke.call_count,2)
+        with patch("core.native_browser.time.monotonic", return_value=115):
             self.assertTrue(browser.dismiss_payment_notice(document,url,"account"))
         self.assertEqual(dismiss.iface_invoke.Invoke.call_count,2)
+        with patch("core.native_browser.time.monotonic", return_value=141):
+            self.assertTrue(browser.dismiss_payment_notice(document,url,"account"))
+        self.assertEqual(dismiss.iface_invoke.Invoke.call_count,3)
         for button in billing: button.iface_invoke.Invoke.assert_not_called()
+
+    def test_variant_replacement_is_closed_immediately_without_waiting_for_old_dialog(self):
+        document, dialog, old_close, old_billing = self.renewal_fixture()
+        browser = fixtures.ExpiredSessionModalTests().browser()
+        url = urlsplit(document.iface_value.CurrentValue)
+        with patch("core.native_browser.time.monotonic", return_value=100):
+            browser.dismiss_payment_notice(document,url,"account")
+        _, replacement, new_close, new_billing = self.declined_fixture()
+        document.children.remove(dialog); document.children.append(replacement); replacement.owner=document
+        with patch("core.native_browser.time.monotonic", return_value=103):
+            self.assertTrue(browser.dismiss_payment_notice(document,url,"account"))
+        old_close.iface_invoke.Invoke.assert_called_once()
+        new_close.iface_invoke.Invoke.assert_called_once()
+        for button in (*old_billing, *new_billing): button.iface_invoke.Invoke.assert_not_called()
+
+    def test_worker_recovers_stable_sessions_after_both_notices_reappear(self):
+        from core.native_browser import NativeBrowsers
+        from core.repository import Repository
+        from core.session_parser import parse_sessions, SESSION_URL
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Repository(directory)
+            aid = repo.save_account({"alias":"Cuenta de prueba", "email":"fixture@example.com"})
+            account = next(a for a in repo.accounts() if a["id"] == aid)
+            client = "00000000-0000-0000-0000-000000000001"
+            clock = [datetime(2026,12,8,12,tzinfo=timezone.utc).timestamp()]
+            iso = lambda: datetime.fromtimestamp(clock[0], timezone.utc).isoformat().replace("+00:00","Z")
+            text = ("Active sessions\nChatGPT Web\nComputer · windows · Dec 6, 2026 at 12:14 PM · Lima, LMA\n"
+                    "Current session\nChatGPT Android App\nSM-A155M · android · Dec 3, 2026 at 3:20 PM · Lima, LMA")
+            native = NativeBrowsers(repo)
+            payload = {"accountId":aid,"clientId":client,"url":SESSION_URL,"timezone":"America/Lima","rows":parse_sessions(text)}
+            with patch("core.browser_provider.utc_now",side_effect=iso):
+                native.provider.ingest(payload); clock[0] += 3; native.provider.ingest(payload)
+            preserved = repo.browser_state(aid)["sessions"]
+            document, declined, first_close, first_billing = self.declined_fixture()
+            _, review, second_close, second_billing = self.renewal_fixture()
+            document.children = [Element("Text", line) for line in text.splitlines()] + [declined]
+            for child in document.children: child.owner = document
+            first_close.iface_invoke.Invoke.side_effect = lambda: document.children.remove(declined)
+            second_close.iface_invoke.Invoke.side_effect = lambda: document.children.remove(review)
+            window = Mock(handle=101)
+            window.process_id.return_value = 77
+            window.descendants.side_effect = lambda control_type=None: [document] if control_type == "Document" else []
+            desktop = Mock(); desktop.return_value.windows.return_value = [window]
+            profile = repo.directory / "profiles" / aid / "normal-chrome"
+            process = SimpleNamespace(info={"name":"chrome.exe"},pid=77,cmdline=lambda:["--user-data-dir="+str(profile)])
+            psutil = SimpleNamespace(process_iter=lambda _: [process], Process=lambda _: SimpleNamespace(children=lambda **_:[]), Error=OSError)
+            com = SimpleNamespace(CoInitialize=Mock(), CoUninitialize=Mock())
+            original_import = builtins.__import__
+            def importing(name,*args,**kwargs):
+                if name == "pythoncom": return com
+                if name == "psutil": return psutil
+                if name == "pywinauto": return SimpleNamespace(Desktop=desktop)
+                return original_import(name,*args,**kwargs)
+            native.revoker = Mock()
+            native.revoker.can_act.return_value = True
+            native.revoker.check.return_value = False
+            native.revoker.last_synchronized = {}
+            native.recovery = Mock()
+            states=[]
+            stop = Mock(); stop.is_set.side_effect = lambda: len(states) >= 6
+            def waiting(seconds):
+                states.append(repo.browser_state(aid))
+                self.assertEqual(states[-1]["sessions"],preserved)
+                if len(states) == 3:
+                    document.children.append(review); review.owner=document
+                clock[0] += seconds
+            stop.wait.side_effect = waiting
+            lock = Mock(); lock.acquire.return_value = True
+            presentation = Mock(); presentation.apply.return_value = {}
+            with patch("builtins.__import__",side_effect=importing), \
+                 patch("core.native_browser.InstanceLock",return_value=lock), \
+                 patch("core.native_browser.WindowBackground",return_value=presentation), \
+                 patch("core.native_browser.time.monotonic",side_effect=lambda:clock[0]), \
+                 patch("core.native_browser.utc_now",side_effect=iso), \
+                 patch("core.browser_provider.utc_now",side_effect=iso):
+                native.account_loop(account,stop)
+            self.assertEqual([s["status"] for s in states],
+                ["SIN CONFIRMAR","LEYENDO","OBSERVANDO","SIN CONFIRMAR","LEYENDO","OBSERVANDO"])
+            first_close.iface_invoke.Invoke.assert_called_once()
+            second_close.iface_invoke.Invoke.assert_called_once()
+            for button in (*first_billing,*second_billing): button.iface_invoke.Invoke.assert_not_called()
+            self.assertEqual(native.revoker.check.call_count,2)
+            native.recovery.action.assert_not_called()
 
     def test_review_modal_revalidates_document_and_target_before_dismiss(self):
         document, _, dismiss, billing = self.renewal_fixture()

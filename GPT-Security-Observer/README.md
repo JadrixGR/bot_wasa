@@ -4,7 +4,7 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.10.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.11.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
@@ -35,6 +35,8 @@ La versión 1.0.9 reconoce también el aviso **Review payment method / Plus plan
 Una lectura fallida o una sesión del observador cerrada no se interpreta como cierre de las sesiones de los clientes. La sesión actual del observador se diferencia de las demás.
 
 La versión 1.0.10 corrige un fallo de empaquetado de 1.0.9: el ejecutable conservaba una variante anterior de `payment_notice_target` que rechazaba el tipo accesible `Window`, aunque las fuentes ya admitían diálogos dentro del documento oficial. Se reconstruye con `PyInstaller --clean`. Antes de generar cada instalador, `scripts/verify_worker.py` compara el código de todos los módulos propios incluidos en `Observador.exe` con las fuentes actuales y rechaza diferencias, incluidas las funciones anidadas. Las pruebas del aviso de pago también se ejecutan contra el módulo extraído del ejecutable de distribución.
+
+La versión 1.0.11 reconoce ambas variantes observadas del aviso de pago: **Review payment method** y **Plus plan failed to renew** con **Change / Try again**. La identificación exige el título y su explicación dentro del mismo aviso, sin depender del nombre de los botones de facturación. Solo invoca un cierre explícito. Un aviso nuevo o que reaparece después de desaparecer se atiende en la siguiente lectura; la espera entre intentos solo se aplica al mismo diálogo que siga abierto. Una prueba del ciclo del observador verifica el cierre de ambas variantes, la recuperación de dos lecturas estables y la conservación de las sesiones existentes. El diagnóstico distingue solicitar el cierre de confirmar la lectura posterior.
 
 ## Integración con Render
 
