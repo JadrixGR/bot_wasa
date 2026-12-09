@@ -167,6 +167,8 @@ class PaymentNoticeTests(unittest.TestCase):
             first_close.iface_invoke.Invoke.side_effect = lambda: document.children.remove(declined)
             second_close.iface_invoke.Invoke.side_effect = lambda: document.children.remove(review)
             window = Mock(handle=101)
+            window.element_info = SimpleNamespace(control_type="Window")
+            document.owner = window
             window.process_id.return_value = 77
             window.descendants.side_effect = lambda control_type=None: [document] if control_type == "Document" else []
             desktop = Mock(); desktop.return_value.windows.return_value = [window]

@@ -53,24 +53,26 @@ def verify(executable, source_root):
         raise ValueError('El ejecutable contiene código desactualizado: ' + ', '.join(stale)
                          + '. Reconstruye con PyInstaller --clean antes de empaquetar.')
     print(f'Código incluido: {len(modules) + 1} módulos coinciden con las fuentes actuales.')
-    return pyz.extract('core.native_browser')
+    return {name:pyz.extract(name) for name in ('core.browser_health','core.native_browser')}
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('executable', type=Path)
-    parser.add_argument('--test-payment', action='store_true')
+    parser.add_argument('--test-browser', '--test-payment', dest='test_browser', action='store_true')
     args = parser.parse_args()
     try:
         root = Path(__file__).resolve().parents[1]
-        native_code = verify(args.executable, root)
-        if args.test_payment:
+        bundled = verify(args.executable, root)
+        if args.test_browser:
             # Exercise the code actually shipped, not a source-only stand-in.
             # These tests use fake accessibility nodes; no real browser opens.
             sys.path.insert(0, str(root))
-            native = importlib.import_module('core.native_browser')
-            exec(native_code, native.__dict__)
-            suite = unittest.defaultTestLoader.discover(str(root / 'tests'), pattern='test_payment_notice.py')
+            for name, code in bundled.items():
+                module = importlib.import_module(name)
+                exec(code, module.__dict__)
+            suite = unittest.TestSuite(unittest.defaultTestLoader.discover(str(root / 'tests'), pattern=pattern)
+                for pattern in ('test_payment_notice.py','test_browser_health.py'))
             if not unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful():
                 parser.exit(1, 'Fallaron las pruebas del módulo incluido en el ejecutable.\n')
     except (ValueError, KeyError, OSError) as error:

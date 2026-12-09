@@ -18,6 +18,7 @@ from .recovery import Recovery
 from .security import InstanceLock
 from .session_revoker import SessionRevoker
 from .background_window import WindowBackground, CHROME_BACKGROUND_ARGUMENTS
+from .browser_health import BrowserHealth, LoadGate, memory_status, window_failure
 from .repository import utc_now, utc
 
 
@@ -225,9 +226,10 @@ def payment_notice_target(document):
 
 class RequestedSessionRead:
     """One bounded reload per request, then fresh, stable UI evidence only."""
-    def __init__(self, repo, account_id, can_act, now=time.time):
+    def __init__(self, repo, account_id, can_act, now=time.time, permit_reload=None):
         self.repo, self.account_id, self.can_act, self.now = repo, account_id, can_act, now
         self.active = None
+        self.permit_reload = permit_reload or (lambda: True)
 
     @staticmethod
     def timestamp(value):
@@ -281,7 +283,7 @@ class RequestedSessionRead:
                 return "wait"
         reloads = [b for b in window.descendants(control_type="Button")
                    if b.element_info.automation_id == "view_1003" and b.is_enabled()]
-        if len(reloads) != 1 or not self.can_act():
+        if len(reloads) != 1 or not self.can_act() or not self.permit_reload():
             return "wait"
         self.reset_candidate()
         if not self.can_act():
@@ -318,6 +320,8 @@ class NativeBrowsers:
         self.revoker=SessionRevoker(repo,should_continue=self.worker_active)
         self.expired_login_attempts={}
         self.payment_dismiss_attempts={}
+        self.load_gate=LoadGate()
+        self.health=BrowserHealth(self.load_gate)
 
     def worker_active(self,account_id):
         worker=self.workers.get(account_id)
@@ -369,11 +373,11 @@ class NativeBrowsers:
             client_id=state.get("clientId") or str(uuid.uuid4())
             self.repo.set_browser_state(aid,{**state,"clientId":client_id,"status":"ABRIENDO NAVEGADOR"})
             last_poll=0
-            requested_read=RequestedSessionRead(self.repo,aid,lambda:self.revoker.can_act(aid))
+            requested_read=RequestedSessionRead(self.repo,aid,lambda:self.revoker.can_act(aid),
+                permit_reload=lambda:self.permit_load(aid))
             refreshed_at=state.get("refreshedAt") or state.get("capturedAt") or "1970-01-01T00:00:00Z"
             launch_time=0
             last_navigation=0
-            incomplete_since=0
             stage="leer el perfil"
             while not stop.is_set() and not self.repo.state("stop",False):
                 browser_pid=None
@@ -387,6 +391,8 @@ class NativeBrowsers:
                 if browser_pid is None:
                     if time.monotonic()-launch_time<30:
                         stop.wait(3);continue
+                    if not self.permit_load(aid):
+                        self.unavailable(aid,client_id,"unavailable");stop.wait(3);continue
                     process=subprocess.Popen([str(chrome_executable()),*CHROME_BACKGROUND_ARGUMENTS,"--user-data-dir="+str(profile),"--force-renderer-accessibility","--no-first-run","--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     refreshed_at=utc_now()
                     launch_time=time.monotonic();window=None;stop.wait(5);continue
@@ -395,16 +401,23 @@ class NativeBrowsers:
                 except psutil.Error:pass
                 matches=[w for w in Desktop(backend="uia").windows(class_name="Chrome_WidgetWin_1",visible_only=False) if w.process_id() in pids]
                 if not matches:
+                    self.unavailable(aid,client_id,"unavailable")
                     if time.monotonic()-launch_time>=30:
+                        if not self.permit_load(aid):stop.wait(3);continue
                         subprocess.Popen([str(chrome_executable()),*CHROME_BACKGROUND_ARGUMENTS,"--user-data-dir="+str(profile),"--force-renderer-accessibility","--new-window",SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                         launch_time=time.monotonic()
                     self.diagnostic(aid,"Esperando la ventana del perfil propio")
                     stop.wait(3);continue
                 pages=[]
+                faults=[]
                 background=self.repo.config()["background_browser"] and not self.repo.state("browser_visible_"+aid,False)
                 for candidate_window in matches:
                     view=presentation.apply(candidate_window.handle,background)
                     self.repo.set_state("browser_window_"+aid,{**view,"checkedAt":time.time()})
+                    fault=window_failure(candidate_window)
+                    if fault and fault!="login":
+                        faults.append((candidate_window,fault))
+                        continue
                     docs=[]
                     for candidate_doc in candidate_window.descendants(control_type="Document"):
                         u=urlsplit(page_url(candidate_doc))
@@ -412,8 +425,21 @@ class NativeBrowsers:
                     if len(docs)==1:pages.append((candidate_window,*docs[0]))
                 self.repo.set_state("profile_windows_"+aid,{"owned":len(matches),"officialPages":len(pages)})
                 if not pages:
-                    self.diagnostic(aid,"No se puede identificar la página oficial")
-                    self.unavailable(aid,client_id,"unavailable");stop.wait(5);continue
+                    self.unavailable(aid,client_id,"unavailable")
+                    failing,reason=next(((w,r) for w,r in faults if r not in {"protected","foreign"}),
+                        faults[0] if faults else (matches[0],"unavailable"))
+                    self.diagnostic(aid,{"memory":"Chrome sin memoria; preparando recuperación del perfil",
+                        "crash":"La pestaña de Chrome falló; preparando recuperación",
+                        "network":"Error de red; se reintentará sin borrar el perfil",
+                        "protected":"Chrome requiere revisión manual de una verificación o aviso de seguridad",
+                        "foreign":"El perfil no muestra la página oficial de sesiones",
+                        "unavailable":"Esperando la página de sesiones; se recuperará si no vuelve"}[reason])
+                    action=self.recover_browser(aid,failing,reason,profile)
+                    if action:
+                        last_poll=0;requested_read.active=None
+                        refreshed_at=utc_now()
+                        if action=="restart":launch_time=time.monotonic();window=None
+                    stop.wait(5);continue
                 selected=next((page for page in pages if window is not None and page[0].handle==window.handle),None)
                 if selected is None:
                     selected=next((page for page in pages if page[2].path=="/settings/security"),pages[0])
@@ -463,6 +489,7 @@ class NativeBrowsers:
                             reload=[b for b in window.descendants(control_type="Button") if b.element_info.automation_id=="view_1003"]
                             if len(reload)==1:
                                 if not self.revoker.can_act(aid):break
+                                if not self.permit_load(aid):stop.wait(3);continue
                                 refreshed_at=utc_now();reload[0].iface_invoke.Invoke();stop.wait(5);last_poll=0;continue
                         try:
                             rows=parse_sessions(content)
@@ -471,23 +498,22 @@ class NativeBrowsers:
                             # Provider requires two stable observations before reporting success.
                             if self.repo.browser_state(aid).get("status")=="OBSERVANDO":
                                 last_poll=time.monotonic()
+                                self.health.healthy(aid)
                                 try:
                                     if self.revoker.check(content_root,aid):last_poll=0
                                     stable_state=self.repo.browser_state(aid)
                                     requested_read.complete(stable_state,self.revoker.last_synchronized.get(aid)==stable_state.get("capturedAt"))
                                     self.repo.set_state("revocation_diagnostic_"+aid,"")
                                 except Exception:self.repo.set_state("revocation_diagnostic_"+aid,"No se pudo confirmar la revisión de cierres individuales; se reintentará")
-                            incomplete_since=0
                         except ValueError as error:
                             self.diagnostic(aid,"Lectura pendiente: "+str(error))
                             self.repo.set_state("browser_read_diagnostic_"+aid,{"sessionTitles":len(re.findall(r"ChatGPT (?:Web|Android App|iOS App|Desktop|macOS|Windows)",content)),
                                 "currentLabel":bool(re.search(r"Sesi[oó]n actual|Current session",content)),"scoped":content_root is not doc})
                             self.unavailable(aid,client_id,"unavailable")
-                            incomplete_since=incomplete_since or time.monotonic()
-                            if time.monotonic()-incomplete_since>60:
-                                reload=[b for b in window.descendants(control_type="Button") if b.element_info.automation_id=="view_1003"]
-                                if len(reload)==1:reload[0].iface_invoke.Invoke()
-                                incomplete_since=time.monotonic();stop.wait(5)
+                            action=self.recover_browser(aid,window,"unavailable",profile)
+                            if action:
+                                last_poll=0;requested_read.active=None;refreshed_at=utc_now()
+                                if action=="restart":launch_time=time.monotonic();window=None
                 elif is_login:
                     self.unavailable(aid,client_id,"signed_out")
                     self.login_step(doc,url,content,aid,client_id)
@@ -495,6 +521,7 @@ class NativeBrowsers:
                     if url.netloc=="chatgpt.com" and url.path in {"/","/auth/callback"} and time.monotonic()-last_navigation>60:
                         # The normal browser routes this URL to this dedicated profile.
                         # No debugging connection or global keyboard input is required.
+                        if not self.permit_load(aid):stop.wait(3);continue
                         subprocess.Popen([str(chrome_executable()),*CHROME_BACKGROUND_ARGUMENTS,"--user-data-dir="+str(profile),SESSION_URL],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                         last_navigation=time.monotonic()
                         self.diagnostic(aid,"Abriendo la lista de sesiones después del acceso")
@@ -521,6 +548,31 @@ class NativeBrowsers:
                 except Exception:pass
 
     def diagnostic(self,aid,message):self.repo.set_state("browser_diagnostic_"+aid,message)
+
+    def permit_load(self,aid):
+        memory=memory_status()
+        self.repo.set_state("memory_status",{**memory,"checkedAt":utc_now()})
+        if memory["low"]:
+            self.diagnostic(aid,f"Memoria baja en esta PC: {memory['availableMB']} MB libres; esperando antes de cargar Chrome")
+            return False
+        return self.load_gate.claim()
+
+    def recover_browser(self,aid,window,reason,profile):
+        def still_owned():
+            if not self.revoker.can_act(aid):return False
+            try:
+                import psutil
+                process=psutil.Process(window.process_id())
+                for _ in range(8):
+                    if process.name().lower()=="chrome.exe" and "--user-data-dir="+str(profile) in process.cmdline():
+                        return process.is_running()
+                    process=process.parent()
+                    if process is None:return False
+            except Exception:pass
+            return False
+        memory=memory_status()
+        self.repo.set_state("memory_status",{**memory,"checkedAt":utc_now()})
+        return self.health.recover(aid,window,reason,still_owned,lambda message:self.diagnostic(aid,message),memory["low"])
 
     def unavailable(self,aid,client_id,reason):
         self.provider.ingest({"accountId":aid,"clientId":client_id,"url":SESSION_URL,"error":reason})
