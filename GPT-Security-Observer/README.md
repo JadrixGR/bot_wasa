@@ -4,7 +4,7 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.12.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.13.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
@@ -62,9 +62,17 @@ En el panel del bot, **Autenticador → Accesos → Editar**, configura **Sesion
 
 Una sesión nueva asociada de forma única por horario ocupa el cupo del solicitante probable. Una lectura estable posterior que ya no incluya esa sesión libera el cupo. Mientras se comprueba el último código enviado, se reserva temporalmente un cupo para impedir solicitudes simultáneas. Las coincidencias ambiguas requieren revisión; no se atribuyen automáticamente a una persona.
 
-Al vencer el código se solicita una lectura adicional de esa cuenta, sin esperar los dos minutos de la consulta habitual. El observador consulta estas solicitudes cada cinco segundos y vuelve a cargar la lista al llegar la hora de vencimiento exacta del código. Si la nueva lectura confirma que no apareció una sesión compatible, el cupo queda libre para pedir otro código. Una sesión de otra hora no retiene ese cupo. Si la lectura no está disponible o una sesión es ambigua, el bot explica la comprobación pendiente o la revisión necesaria; el cronómetro por sí solo no demuestra que nadie entró.
+Al vencer el código se solicita una lectura adicional de esa cuenta, sin esperar la consulta habitual. El observador consulta estas solicitudes cada cinco segundos y vuelve a cargar la lista al llegar la hora de vencimiento exacta del código. Si la nueva lectura confirma que no apareció una sesión compatible, el cupo queda libre para pedir otro código. Una sesión de otra hora no retiene ese cupo. Si la lectura no está disponible o una sesión es ambigua, el bot explica la comprobación pendiente o la revisión necesaria; el cronómetro por sí solo no demuestra que nadie entró.
 
 Si la cuenta está monitorizada pero no hay una lectura fiable de los últimos cinco minutos, el bot pide esperar o contactar al administrador. Esto evita afirmar que todos salieron cuando se perdió la fuente. Desactivar el monitoreo de esa cuenta suspende este control. Cada miembro corresponde a su WhatsApp dentro de la cuenta: los códigos que solicita el cliente y los que el propietario envía mediante el comando del bot usan el mismo registro y el mismo límite. Un envío del propietario crea el acceso si aún no existe, con un dispositivo por defecto, y conserva un límite de dos o más que ya se haya autorizado.
+
+## Cierre de accesos sin código
+
+La versión 1.0.13 revisa los cambios visibles sin esperar la siguiente recarga periódica. Las instalaciones nuevas consultan cada 60 segundos por defecto. Se respeta el intervalo ya guardado y se escalonan las recargas si hay varios perfiles.
+
+Render puede autorizar un cierre individual al recibir la primera lectura estable y reciente de una sesión nueva sin envío compatible. Vuelve a comprobar la autorización antes de actuar. Se excluyen la sesión del observador, las referencias iniciales, los dispositivos ambiguos y los envíos pendientes.
+
+El observador solicita otra recarga tras actuar. El cierre se confirma cuando la fila ya no aparece en la lectura estable posterior. Si sigue presente, se permite un segundo intento con un permiso nuevo. Una actualización permite volver a revisar una vez los casos que agotaron sus intentos si aún coinciden. Una lectura interrumpida o una cuenta que requiere volver a iniciar sesión impiden garantizar el cierre.
 
 ## Vencimientos y cierre individual
 

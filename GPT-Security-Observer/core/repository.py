@@ -10,7 +10,7 @@ from .security import clean, data_dir
 
 STATES = ["VERIFICADO", "ALERTA RECIBIDA", "PENDIENTE", "SIN CONFIRMAR", "REQUIERE REVISIÓN"]
 DEFAULTS = {"url": "https://whatsapp-qr-render-bot.onrender.com", "timezone": "America/Lima", "source_timezone": "America/Lima",
-            "heartbeat_seconds": 60, "poll_seconds": 120, "timeout_seconds": 15, "retries": 5,
+            "heartbeat_seconds": 60, "poll_seconds": 60, "timeout_seconds": 15, "retries": 5,
             "retention_days": 180, "notifications": True, "background_browser": True}
 
 

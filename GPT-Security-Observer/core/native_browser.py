@@ -239,6 +239,12 @@ class RequestedSessionRead:
         state = self.repo.browser_state(self.account_id)
         self.repo.set_browser_state(self.account_id, {**state, "status": "LEYENDO", "candidate": None})
 
+    def verify_close(self):
+        # Don't wait for the next server poll. Keep any later read requested
+        # by Render in the repository until its own timestamp is satisfied.
+        mark = datetime.fromtimestamp(self.now(), timezone.utc).isoformat().replace("+00:00", "Z")
+        self.active = {"notBefore": mark, "attempts": 0}
+
     def before_read(self, window, document, owned_handles, blocked=False):
         if not self.can_act():
             return "wait"
@@ -373,6 +379,7 @@ class NativeBrowsers:
             client_id=state.get("clientId") or str(uuid.uuid4())
             self.repo.set_browser_state(aid,{**state,"clientId":client_id,"status":"ABRIENDO NAVEGADOR"})
             last_poll=0
+            last_content=None
             requested_read=RequestedSessionRead(self.repo,aid,lambda:self.revoker.can_act(aid),
                 permit_reload=lambda:self.permit_load(aid))
             refreshed_at=state.get("refreshedAt") or state.get("capturedAt") or "1970-01-01T00:00:00Z"
@@ -479,13 +486,17 @@ class NativeBrowsers:
                 if is_sessions:
                     requested_action=requested_read.before_read(window,doc,{owned.handle for owned in matches})
                     if requested_action in {"reload","wait"}:
-                        self.diagnostic(aid,"Comprobando las sesiones después de vencer el código")
+                        self.diagnostic(aid,"Actualizando la lista de sesiones")
                         stop.wait(3);continue
                     forced=requested_action=="read"
                     if forced:
                         refreshed_at=requested_read.active["refreshedAt"]
-                    if forced or time.monotonic()-last_poll>=int(self.repo.config()["poll_seconds"]):
-                        if last_poll and not forced:
+                    # Read changed lists immediately. Do not reload over a
+                    # newly visible session while collecting the stable pair.
+                    changed=last_content is not None and content!=last_content
+                    interval=int(self.repo.config()["poll_seconds"])
+                    if forced or changed or not last_poll or time.monotonic()-last_poll>=interval:
+                        if last_poll and not forced and not changed:
                             reload=[b for b in window.descendants(control_type="Button") if b.element_info.automation_id=="view_1003"]
                             if len(reload)==1:
                                 if not self.revoker.can_act(aid):break
@@ -494,17 +505,25 @@ class NativeBrowsers:
                         try:
                             rows=parse_sessions(content)
                             self.provider.ingest({"accountId":aid,"clientId":client_id,"url":SESSION_URL,"rows":rows,"timezone":self.repo.config()["source_timezone"],"refreshedAt":refreshed_at})
+                            last_content=content
                             self.diagnostic(aid,"Lista de sesiones recibida desde Chrome")
                             # Provider requires two stable observations before reporting success.
                             if self.repo.browser_state(aid).get("status")=="OBSERVANDO":
                                 last_poll=time.monotonic()
                                 self.health.healthy(aid)
                                 try:
-                                    if self.revoker.check(content_root,aid):last_poll=0
+                                    verify_close=self.revoker.check(content_root,aid)
                                     stable_state=self.repo.browser_state(aid)
                                     requested_read.complete(stable_state,self.revoker.last_synchronized.get(aid)==stable_state.get("capturedAt"))
+                                    if verify_close:
+                                        requested_read.verify_close()
+                                        last_poll=0
                                     self.repo.set_state("revocation_diagnostic_"+aid,"")
-                                except Exception:self.repo.set_state("revocation_diagnostic_"+aid,"No se pudo confirmar la revisión de cierres individuales; se reintentará")
+                                except Exception:
+                                    self.repo.set_state("revocation_diagnostic_"+aid,"No se pudo confirmar la revisión de cierres individuales. Se reintentará.")
+                                    # Retry transport errors without triggering a reload loop.
+                                    last_poll=time.monotonic()-interval+15
+                            else:last_poll=0
                         except ValueError as error:
                             self.diagnostic(aid,"Lectura pendiente: "+str(error))
                             self.repo.set_state("browser_read_diagnostic_"+aid,{"sessionTitles":len(re.findall(r"ChatGPT (?:Web|Android App|iOS App|Desktop|macOS|Windows)",content)),

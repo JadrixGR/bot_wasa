@@ -163,6 +163,59 @@ class RevokerTests(unittest.TestCase):
         target.iface_invoke.Invoke.assert_called_once()
         confirm.iface_invoke.Invoke.assert_called_once()
 
+    def test_delayed_individual_trusted_device_prompt_in_english_and_spanish(self):
+        for prompt in ("Log out of this device?", "Log out of trusted device",
+                       "Are you sure you want to log out of this session?",
+                       "¿Cerrar sesión en este dispositivo de confianza?"):
+            with self.subTest(prompt=prompt):
+                document,row,target,confirm=self.fixture_dialog()
+                window=target.top_level_parent()
+                open_dialog=target.iface_invoke.Invoke.side_effect
+                target.iface_invoke.Invoke.side_effect=None
+                ticks=[]
+                def pause(_):
+                    ticks.append(1)
+                    if len(ticks)==7:
+                        open_dialog()
+                        header=window.children[-1].children[0]
+                        header.element_info.control_type="Heading"
+                        header.element_info.name=prompt
+                        confirm.element_info.name="Log out"
+                self.assertTrue(request_individual_logout(document,row,pause=pause))
+                confirm.iface_invoke.Invoke.assert_called_once()
+
+    def test_no_action_is_reported_for_unchanged_row_or_an_unrelated_confirmation(self):
+        for mode in ("no_modal","previous","unknown","global"):
+            with self.subTest(mode=mode):
+                document,row,target,confirm=self.fixture_dialog()
+                window=target.top_level_parent()
+                open_dialog=target.iface_invoke.Invoke.side_effect
+                if mode=="no_modal":target.iface_invoke.Invoke.side_effect=None
+                elif mode=="previous":open_dialog()
+                else:
+                    def prompt():
+                        open_dialog()
+                        window.children[-1].children[0].element_info.name=(
+                            "Log out of all devices?" if mode=="global" else "Delete?")
+                    target.iface_invoke.Invoke.side_effect=prompt
+                self.assertFalse(request_individual_logout(document,row,pause=lambda _:None))
+                if mode=="previous":target.iface_invoke.Invoke.assert_not_called()
+                confirm.iface_invoke.Invoke.assert_not_called()
+
+    def test_direct_individual_logout_still_needs_server_verification(self):
+        document,row,target,confirm=self.fixture_dialog()
+        target.iface_invoke.Invoke.side_effect=lambda:document.children.remove(target)
+        self.assertTrue(request_individual_logout(document,row,pause=lambda _:None))
+        confirm.iface_invoke.Invoke.assert_not_called()
+
+    def test_no_orders_no_ui_scans(self):
+        document,row,buttons,repo,client,job,permission=self.blocked_fixture()
+        client.request.side_effect=lambda *args:{"jobs":[]}
+        with patch("core.session_revoker.find_close_target") as scan:
+            self.run_revoker(document,repo,client)
+        scan.assert_not_called()
+        self.assertEqual(client.request.call_args_list[0].args[2]["snapshots"][0]["closeVersion"],2)
+
     def test_never_confirms_all_devices_or_an_expired_permission(self):
         document,row,target,confirm=self.fixture_dialog("Cerrar sesión en todos los dispositivos")
         self.assertFalse(request_individual_logout(document,row,pause=lambda _:None))

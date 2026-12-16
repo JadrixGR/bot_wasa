@@ -14,7 +14,9 @@ const RECIPIENT = "51921444991";
 const DEFAULT_BLOCKED_DEVICES = ["CRT-LX3", "23100RN82L"];
 const TECHNICAL_EVENTS = new Set(["fuente_no_disponible", "observador_sin_sesion"]);
 const TECHNICAL_DEBOUNCE_MS = 10 * 60000;
-const UNRECOGNIZED_ACCESS_GRACE_MS = 60000;
+const CLOSE_PERMISSION_MS = 10000;
+// Only a new page loaded after the action can confirm it or justify a retry.
+const verificationMark = job => (job.resultAt || job.claimedAt) + 1;
 const CORRELATION_BRIEF = {
   "ASOCIACIÓN PROBABLE; USO NO VERIFICABLE": "coincidencia probable",
   "COINCIDENCIA AMBIGUA; REQUIERE REVISIÓN": "coincidencia ambigua",
@@ -334,21 +336,27 @@ class SecurityObserver {
     return d.grants.length !== before;
   }
   unrecognizedAccess(id, account, session, d = this.data) {
-    if (!account.enabled || !account.command || session.current || session.ambiguous) return null;
+    if (!account.enabled || !account.command || session.current || session.ambiguous || !session.device) return null;
     // Do not act if two PCs/accounts still claim the same command.
     if (d.observers.filter(o => !o.revoked).flatMap(o => o.accounts.filter(a => a.enabled && a.command === account.command)).length !== 1) return null;
     const evidence = d.events.filter(e => e.observerId === id && e.accountId === account.id && e.sessionKey === session.key);
     const floor = Math.max(Date.parse(d.trackingSince), Date.parse(account.registeredAt), Date.parse(d.unrecognizedAccessSince));
     if (!evidence.length || evidence.some(e => e.source !== "browser" || e.simulated || e.eventType !== "sesion_nueva" ||
-      e.commandAtReceipt !== account.command || !Number.isFinite(Date.parse(e.receivedAt)) ||
+      e.commandAtReceipt !== account.command || e.device !== session.device || !Number.isFinite(Date.parse(e.receivedAt)) ||
       !(Date.parse(e.occurredAt) >= floor && Date.parse(e.occurredAt) <= Date.parse(e.detectedAt)) ||
       this.correlation(e, account, d).label !== "SIN EMISIÓN RECIENTE REGISTRADA")) return null;
     // A send still in flight or with an uncertain result is not evidence of an
     // unauthorized login. Reservations last 180 seconds from their creation.
     if (d.grants.some(g => g.command === account.command && !g.emissionId && evidence.some(e =>
       g.until > Date.parse(e.occurredAt) && g.until - 180000 < Date.parse(e.occurredAt) + 60000))) return null;
-    const notBefore = Math.max(...evidence.flatMap(e => [Date.parse(e.occurredAt) + 60000,
-      Date.parse(e.receivedAt) + UNRECOGNIZED_ACCESS_GRACE_MS]));
+    if (d.emissions.some(em => em.command === account.command && !Number.isFinite(Date.parse(em.expiresAt)) &&
+      evidence.some(e => Date.parse(em.sentAt) <= Date.parse(e.detectedAt) &&
+        Date.parse(em.sentAt) + 60000 > Date.parse(e.occurredAt)))) return null;
+    // The observer already requires two stable reads. A later emission cannot
+    // explain an earlier observation. Recheck delayed deliveries at claim time.
+    // A stale tab (or an old queued event) still requires a fresh page.
+    const notBefore = Math.max(...evidence.flatMap(e => [Date.parse(e.occurredAt),
+      Date.parse(e.detectedAt) - 30000, Date.parse(e.receivedAt) - 60000]));
     return { event: evidence[0], notBefore };
   }
   readRequests(id) {
@@ -375,7 +383,12 @@ class SecurityObserver {
         if (candidate) requestRead(account.id, candidate.notBefore, snapshot);
       }
       for (const job of this.data.revocations.filter(j => j.observerId === id && j.accountId === account.id &&
-        j.reason === "unrecognized_access" && j.state === "executing")) requestRead(account.id, job.claimedAt + 1, snapshot);
+        j.reason === "unrecognized_access" && j.state === "executing")) {
+        const mark = verificationMark(job);
+        requestRead(account.id, mark, snapshot);
+        if (Date.parse(snapshot.refreshedAt) >= mark && snapshot.sessions.some(row => row.key === job.sessionKey))
+          requestRead(account.id, job.claimedAt + CLOSE_PERMISSION_MS + 1, snapshot);
+      }
     }
     return [...requests.values()];
   }
@@ -389,6 +402,7 @@ class SecurityObserver {
       const capturedAt = utc(s.capturedAt), refreshedAt = s.refreshedAt ? utc(s.refreshedAt) : null;
       if (refreshedAt && Date.parse(refreshedAt) > Date.parse(capturedAt)) fail("La recarga no puede ser posterior a la captura.");
       return { observerId: id, accountId: s.accountId, capturedAt, refreshedAt,
+        closeVersion: s.closeVersion === 2 ? 2 : 1,
         sessions: s.sessions.map(x => ({ key: x.key, current: x.current, ambiguous: x.ambiguous === true, device: text(x.device, 100) })) };
     });
     this.change(d => { for (const s of normalized) {
@@ -403,7 +417,7 @@ class SecurityObserver {
       this.reconcileGrants(d, old);
       for (const job of d.revocations.filter(j=>j.observerId===id && j.accountId===s.accountId && j.state==="executing")) {
         if (job.reason === "unrecognized_access") {
-          if (!(Date.parse(s.refreshedAt) > job.claimedAt)) continue;
+          if (!(Date.parse(s.refreshedAt) >= verificationMark(job))) continue;
           const remaining = s.sessions.find(session => session.key === job.sessionKey);
           if (remaining?.current || remaining?.ambiguous) { job.state = "cancelled"; continue; }
           if (!remaining) {
@@ -526,11 +540,12 @@ class SecurityObserver {
       if (!account.command) continue;
       for (const session of snapshot.sessions.filter(s=>!s.current && !s.ambiguous && !blocked.has(deviceModel(s.device)))) {
         const unrecognized = this.unrecognizedAccess(id, account, session);
-        if (unrecognized && this.now() >= unrecognized.notBefore && Date.parse(snapshot.refreshedAt) >= unrecognized.notBefore) {
+        if (unrecognized && this.now() >= unrecognized.notBefore && Date.parse(snapshot.refreshedAt) >= unrecognized.notBefore &&
+          !this.data.technicalConditions.some(c => c.observerId === id && c.accountId === account.id)) {
           const jobId = hash([id, account.id, "unrecognized_access", session.key, unrecognized.event.id].join(":"));
           candidates.push({ id: jobId, observerId: id, accountId: account.id, command: account.command,
             reason: "unrecognized_access", sessionKey: session.key, device: session.device,
-            eventId: unrecognized.event.id, occurredAt: unrecognized.event.occurredAt,
+            eventId: unrecognized.event.id, occurredAt: unrecognized.event.occurredAt, closeVersion: snapshot.closeVersion || 1,
             state: "pending", createdAt: this.now(), attempts: 0 });
           continue;
         }
@@ -550,13 +565,41 @@ class SecurityObserver {
       for (const job of candidates) {
         const existing = d.revocations.find(old => old.id === job.id);
         if (!existing) d.revocations.push(job);
-        else if (job.reason === "unrecognized_access" && existing.state === "cancelled") existing.state = "pending";
+        else if (job.reason === "unrecognized_access") {
+          if (existing.state === "cancelled" && existing.attempts < 2) existing.state = "pending";
+          // A previous release could leave an exact match parked in review
+          // indefinitely. Permit one recovery per upgrade, never per poll.
+          const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === job.accountId);
+          if (existing.state === "review" && existing.attempts >= 2 &&
+              (existing.closeVersion || 0) < job.closeVersion &&
+              Date.parse(snapshot.refreshedAt) > existing.claimedAt + CLOSE_PERMISSION_MS &&
+              this.now() - Date.parse(snapshot.refreshedAt) <= 60000) {
+            existing.closeVersion = job.closeVersion;
+            existing.state = "pending";
+            this.audit(d, "unrecognized_access_rechecked", id);
+          }
+        }
       }
       for (const job of d.revocations.filter(j=>j.observerId===id && ["pending","executing"].includes(j.state))) {
-        if (!candidates.some(c=>c.id===job.id)) job.state="cancelled";
+        if (!candidates.some(c=>c.id===job.id)) {
+          // A parallel sync can upload the DOM after the click but before
+          // reloading. Missing there is neither confirmation nor cancellation.
+          if (job.state === "executing" && job.reason === "unrecognized_access") {
+            const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === job.accountId);
+            if (observer.accounts.some(a => a.id === job.accountId && a.enabled && a.command === job.command) &&
+                snapshot && !(Date.parse(snapshot.refreshedAt) >= verificationMark(job)) &&
+                !snapshot.sessions.some(s => s.key === job.sessionKey && (s.current || s.ambiguous))) continue;
+          }
+          job.state="cancelled";
+        }
+        else if (job.state === "executing" && job.reason === "unrecognized_access") {
+          const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === job.accountId);
+          if (!(Date.parse(snapshot.refreshedAt) >= Math.max(verificationMark(job), job.claimedAt + CLOSE_PERMISSION_MS + 1))) continue;
+          job.state = job.attempts < 2 ? "pending" : "review";
+          if (job.state === "review") this.revocationReviewNotice(d, job);
+        }
         else if (job.state==="executing" && this.now()-job.claimedAt>120000) {
           job.state=job.attempts<2 ? "pending" : "review";
-          if (job.state === "review" && job.reason === "unrecognized_access") this.revocationReviewNotice(d, job);
         }
       }
       d.revocations=d.revocations.filter(j=>["pending","executing","review"].includes(j.state) || this.now()-j.createdAt<180*86400000);
@@ -579,31 +622,51 @@ class SecurityObserver {
         j.ambiguous = j.ambiguous || session.ambiguous;
       }
       j.state="executing";j.attempts++;j.claimedAt=this.now();
+      delete j.resultAt;
+      delete j.outcome;
+      if (j.reason === "unrecognized_access") {
+        const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === j.accountId);
+        j.closeVersion = Math.max(j.closeVersion || 0, snapshot.closeVersion || 1);
+      }
       this.audit(d,j.reason === "blocked_device" ? "blocked_device_close_claimed" :
         j.reason === "unrecognized_access" ? "unrecognized_access_close_claimed" : "session_expiry_claimed",id);
-      permission = {allowed:true,sessionKey:j.sessionKey,accountId:j.accountId,validUntil:this.now()+10000,
+      permission = {allowed:true,sessionKey:j.sessionKey,accountId:j.accountId,validUntil:this.now()+CLOSE_PERMISSION_MS,
         ...(j.reason === "unrecognized_access" ? { reason: j.reason } : {}),
         ...(j.reason === "blocked_device" ? {reason:j.reason,blockedDevice:j.blockedDevice,countBefore:j.countBefore,ambiguous:j.ambiguous} : {})};
     });
     return permission || {allowed:false};
   }
-  reportRevocation(id,jobId,state) {
+  reportRevocation(id,jobId,state,outcome) {
     if (!["awaiting_confirmation","review","cancelled"].includes(state)) fail("Resultado inválido.");
     this.change(d=>{
       const job=d.revocations.find(j=>j.id===jobId && j.observerId===id);
       if (!job) fail("Operación no encontrada.",404);
-      if (state!=="awaiting_confirmation" && job.state!=="confirmed") job.state=state;
+      if (!["pending","executing"].includes(job.state)) return;
+      if (state === "awaiting_confirmation") {
+        if (job.reason === "unrecognized_access" && job.state === "executing") {
+          job.resultAt ||= this.now();
+          if (outcome === "unconfirmed_ui") job.outcome = "unconfirmed_ui";
+        }
+        return;
+      }
+      job.state=state;
       if (state==="review") this.revocationReviewNotice(d, job);
     });
     return {ok:true};
   }
   revocationReviewNotice(d, job) {
+    if (job.reason === "unrecognized_access") {
+      if (job.reviewNotifiedAt || job.attempts > 2) return;
+      job.reviewNotifiedAt = this.now();
+    }
     const account = d.observers.find(observer => observer.id === job.observerId)?.accounts.find(account => account.id === job.accountId);
     this.notice(d, job.observerId, [job.reason === "blocked_device" ? "⚠️ CIERRE DE DISPOSITIVO BLOQUEADO PENDIENTE" :
       job.reason === "unrecognized_access" ? "⚠️ CIERRE DE ACCESO SIN CÓDIGO PENDIENTE" : "⚠️ CIERRE POR VENCIMIENTO PENDIENTE",
       `Cuenta: ${account?.alias || "Desconocida"}`, ...(job.reason === "blocked_device" ? [`Modelo: ${job.blockedDevice}`] : []),
+      ...(job.reason === "unrecognized_access" ? [`Dispositivo: ${job.device || "no identificado"}`] : []),
       memberBrief(account && this.sessionMember(job.observerId, account, { key: job.sessionKey, ambiguous: job.ambiguous }, d)),
-      `Revisión: ${noticeTime(this.now())}`, "Cierre sin confirmar. Revisa el historial."].join("\n"));
+      `Revisión: ${noticeTime(this.now())}`, job.outcome === "unconfirmed_ui"
+        ? "Chrome no confirmó la acción. Revisa el dispositivo." : "Cierre sin confirmar. Revisa el historial."].join("\n"));
   }
   recordEmission(ownerId, event) {
     if (ownerId !== "owner") return;
@@ -794,7 +857,7 @@ class SecurityObserver {
     });
     router.get("/revocations",device,(req,res)=>res.json({jobs:this.revocations(req.observer.id)}));
     router.post("/revocations/:id/claim",device,(req,res)=>res.json(this.claimRevocation(req.observer.id,req.params.id)));
-    router.post("/revocations/:id/result",device,(req,res)=>res.json(this.reportRevocation(req.observer.id,req.params.id,req.body.state)));
+    router.post("/revocations/:id/result",device,(req,res)=>res.json(this.reportRevocation(req.observer.id,req.params.id,req.body.state,req.body.outcome)));
     router.get("/accounts", (req, res) => res.json(req.observer ? req.observer.accounts : this.publicStatus().flatMap(o => o.accounts)));
     router.get("/catalog", admin, (_req, res) => res.json(this.getCatalog()));
     router.post("/events", device, (req, res) => res.json(this.events(req.observer.id, req.body.events)));

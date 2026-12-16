@@ -48,6 +48,24 @@ class RequestedReadTests(unittest.TestCase):
     def before(self, **kwargs):
         return self.reader.before_read(self.window, self.document, {101}, **kwargs)
 
+    def test_close_verification_starts_locally_and_does_not_lose_later_server_request(self):
+        later=self.iso(self.now[0]+60)
+        self.repo.set_state("session_read_request_"+self.aid,{"notBefore":later})
+        self.reader.verify_close()
+        self.assertEqual(self.before(),"reload")
+        self.now[0]+=6
+        self.assertEqual(self.before(),"wait")
+        self.document.element_info.runtime_id=[42,11]
+        self.assertEqual(self.before(),"read")
+        self.observe(self.now[0],self.now[0]-6)
+        self.now[0]+=3
+        self.observe(self.now[0],self.now[0]-9)
+        self.assertTrue(self.reader.complete(self.repo.browser_state(self.aid),True))
+        self.assertEqual(self.before(),"normal")
+        self.now[0]+=60
+        self.assertEqual(self.before(),"reload")
+        self.assertEqual(self.reader.active["notBefore"],later)
+
     def test_reload_discards_cached_candidate_then_requires_two_fresh_stable_reads_and_upload(self):
         previous = self.repo.browser_state(self.aid)
         self.assertEqual(self.before(), "reload")

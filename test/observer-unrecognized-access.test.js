@@ -12,7 +12,7 @@ function setup(t, eventPatch = {}, rowPatch = {}) {
   hub.setAccounts(id, [{ id: "account01", alias: "GPT01", command: "/gpt01" }]);
   const current = { key: "a".repeat(64), current: true };
   const row = { key: "b".repeat(64), current: false, device: "Windows", ...rowPatch };
-  const snapshot = (rows = [row], refreshedAt = now) => hub.setSnapshots(id, [{ accountId: "account01",
+  const snapshot = (rows = [row], refreshedAt = now, closeVersion = 1) => hub.setSnapshots(id, [{ accountId: "account01", closeVersion,
     capturedAt: new Date(now).toISOString(), ...(refreshedAt === null ? {} : { refreshedAt: new Date(refreshedAt).toISOString() }),
     sessions: [current, ...rows] }]);
   snapshot([]);
@@ -28,14 +28,9 @@ function setup(t, eventPatch = {}, rowPatch = {}) {
       sentAt: new Date(source + 1000).toISOString(), expiresAt: new Date(source + 31000).toISOString(), ...patch }) };
 }
 
-test("pide una recarga después de la espera, cierra solo la fila nueva y confirma únicamente con otra recarga", t => {
+test("autoriza en la primera lectura estable y confirma únicamente con una recarga posterior al resultado", t => {
   const s = setup(t), { hub, id } = s;
-  const readyAt = s.now() + 60000;
-  assert.deepEqual(hub.readRequests(id), [{ accountId: "account01", notBefore: new Date(readyAt).toISOString() }]);
-  assert.equal(hub.revocations(id).length, 0);
-  s.advance(60000); s.snapshot([s.row], readyAt - 1000);
-  assert.equal(hub.revocations(id).length, 0, "una página sin recargar aún no confirma el acceso");
-  s.advance(1); s.snapshot();
+  assert.deepEqual(hub.readRequests(id), []);
   const [job] = hub.revocations(id);
   assert.equal(job.reason, "unrecognized_access");
   assert.equal(job.sessionKey, s.row.key);
@@ -44,9 +39,11 @@ test("pide una recarga después de la espera, cierra solo la fila nueva y confir
   assert.equal(permission.allowed, true); assert.equal(permission.reason, job.reason);
   assert.equal(permission.sessionKey, s.row.key);
   const claimedAt = s.now();
+  s.advance(3000);
   hub.reportRevocation(id, job.id, "awaiting_confirmation");
-  assert.deepEqual(hub.readRequests(id), [{ accountId: "account01", notBefore: new Date(claimedAt + 1).toISOString() }]);
-  s.advance(1000); s.snapshot([], claimedAt);
+  assert.deepEqual(hub.readRequests(id), [{ accountId: "account01", notBefore: new Date(s.now() + 1).toISOString() }]);
+  s.advance(1000); s.snapshot([], claimedAt + 2000);
+  assert.equal(hub.revocations(id).length, 0);
   assert.equal(hub.data.revocations[0].state, "executing");
   s.advance(1000); s.snapshot([]);
   assert.equal(hub.data.revocations[0].state, "confirmed");
@@ -56,6 +53,51 @@ test("pide una recarga después de la espera, cierra solo la fila nueva y confir
   assert.match(message, /Cierre confirmado: .*\(Lima\)/);
   assert.ok(message.split("\n").length <= 6);
   assert.equal(hub.revocations(id).length, 0); assert.deepEqual(hub.readRequests(id), []);
+});
+
+test("una página anterior al acceso requiere recargar, sin esperar el fin del minuto", t => {
+  const s = setup(t);
+  s.advance(1); s.snapshot([s.row], s.source - 1);
+  assert.equal(s.hub.revocations(s.id).length, 0);
+  assert.deepEqual(s.hub.readRequests(s.id), [{accountId: "account01", notBefore: new Date(s.source).toISOString()}]);
+  s.advance(1); s.snapshot();
+  assert.equal(s.hub.revocations(s.id).length, 1);
+});
+
+test("no repite el cierre con la misma página ni con el permiso anterior aún vigente", t => {
+  const s = setup(t), { hub, id } = s;
+  const [job] = hub.revocations(id);
+  hub.claimRevocation(id, job.id);
+  const first = s.now();
+  s.advance(5000); s.snapshot();
+  assert.equal(hub.revocations(id).length, 0);
+  assert.deepEqual(hub.readRequests(id), [{accountId: "account01", notBefore: new Date(first + 10001).toISOString()}]);
+  s.advance(8000); s.snapshot([s.row], first + 5000);
+  assert.equal(hub.revocations(id).length, 0);
+  s.advance(1); s.snapshot();
+  assert.equal(hub.claimRevocation(id, job.id).allowed, true);
+  assert.equal(hub.data.revocations[0].attempts, 2);
+});
+
+test("recupera una orden antigua en revisión solo una vez por actualización con la misma fila y sin código", t => {
+  const s = setup(t), {hub,id} = s;
+  const [job] = hub.revocations(id);
+  hub.change(d => {
+    const j = d.revocations[0];
+    Object.assign(j,{state:"review", attempts:2, claimedAt:s.now()});
+    delete j.closeVersion;
+  });
+  s.advance(70000);
+  assert.equal(hub.revocations(id).length, 0);
+  s.snapshot();
+  assert.equal(hub.claimRevocation(id, job.id).allowed, true);
+  s.advance(20000); s.snapshot();
+  assert.equal(hub.revocations(id).length, 0);
+  assert.equal(hub.revocations(id).length, 0);
+  s.advance(20000); s.snapshot([s.row],s.now(),2);
+  assert.equal(hub.revocations(id).length, 1);
+  s.emission();
+  assert.equal(hub.claimRevocation(id, job.id).allowed, false);
 });
 
 test("una emisión tardía de cliente o propietario cancela el cierre antes de concederlo", t => {
@@ -79,6 +121,14 @@ test("una coincidencia ambigua y un envío aún sin confirmar impiden declarar e
     const s = setup(t);
     s.hub.change(d => d.grants.push({ id: "grant001", command: "/gpt01", memberId: "member001", until: s.source + 180000 }));
     s.ready(); assert.equal(s.hub.revocations(s.id).length, 0);
+  });
+  await t.test("envío sin vencimiento registrado", t => {
+    const s = setup(t); s.emission({ expiresAt:null });
+    assert.equal(s.hub.revocations(s.id).length, 0);
+  });
+  await t.test("el dispositivo no coincide con el evento", t => {
+    const s = setup(t,{device:"Android"});
+    assert.equal(s.hub.revocations(s.id).length, 0);
   });
 });
 
@@ -118,13 +168,17 @@ test("un cierre fallido se intenta como máximo dos veces y avisa sin afirmar é
   const s = setup(t); s.ready();
   const [job] = s.hub.revocations(s.id);
   assert.equal(s.hub.claimRevocation(s.id, job.id).allowed, true);
+  s.hub.reportRevocation(s.id, job.id, "awaiting_confirmation", "unconfirmed_ui");
   s.advance(121000); s.snapshot();
   assert.equal(s.hub.claimRevocation(s.id, job.id).allowed, true);
+  s.hub.reportRevocation(s.id, job.id, "awaiting_confirmation", "unconfirmed_ui");
   s.advance(121000); s.snapshot();
   assert.equal(s.hub.revocations(s.id).length, 0);
   assert.equal(s.hub.data.revocations[0].state, "review");
   const message = s.hub.data.notices.at(-1).message;
   assert.match(message, /CIERRE DE ACCESO SIN CÓDIGO PENDIENTE/);
+  assert.match(message, /Chrome no confirmó la acción/);
+  assert.match(message, /Dispositivo: Windows/);
   assert.doesNotMatch(message, /Cierre confirmado/);
   const count = s.hub.data.notices.length;
   s.hub.revocations(s.id); assert.equal(s.hub.data.notices.length, count);

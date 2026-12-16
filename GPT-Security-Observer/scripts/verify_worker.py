@@ -53,7 +53,7 @@ def verify(executable, source_root):
         raise ValueError('El ejecutable contiene código desactualizado: ' + ', '.join(stale)
                          + '. Reconstruye con PyInstaller --clean antes de empaquetar.')
     print(f'Código incluido: {len(modules) + 1} módulos coinciden con las fuentes actuales.')
-    return {name:pyz.extract(name) for name in ('core.browser_health','core.native_browser')}
+    return {name:pyz.extract(name) for name in ('core.browser_health','core.session_revoker','core.native_browser')}
 
 
 if __name__ == '__main__':
@@ -72,7 +72,7 @@ if __name__ == '__main__':
                 module = importlib.import_module(name)
                 exec(code, module.__dict__)
             suite = unittest.TestSuite(unittest.defaultTestLoader.discover(str(root / 'tests'), pattern=pattern)
-                for pattern in ('test_payment_notice.py','test_browser_health.py'))
+                for pattern in ('test_payment_notice.py','test_browser_health.py','test_session_revoker.py','test_requested_reads.py'))
             if not unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful():
                 parser.exit(1, 'Fallaron las pruebas del módulo incluido en el ejecutable.\n')
     except (ValueError, KeyError, OSError) as error:
