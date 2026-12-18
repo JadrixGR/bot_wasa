@@ -18,7 +18,10 @@ _BULK = re.compile(r"\b(?:all|every|everywhere|tod[ao]s?|devices|sessions|sesion
 _CURRENT = re.compile(r"\b(?:current session|current device|sesión actual|dispositivo actual)\b", re.I)
 _TRUSTED_BADGE = re.compile(r"trusted device|dispositivo de confianza", re.I)
 _TRUSTED_SUBMIT = re.compile(r"log out and remove|cerrar sesi[oó]n y (?:eliminar|quitar)", re.I)
-_TRUSTED_LIST = re.compile(r"\b(?:trusted devices|dispositivos de confianza)\b",re.I)
+_TRUSTED_LIST = re.compile(r"\b(?:from (?:your |the list of )?trusted devices|de (?:tus |la lista de )?dispositivos de confianza)\b",re.I)
+_TRUSTED_LOGOUT = re.compile(
+    r"log out and remove (?:this )?trusted device"
+    r"|cerrar sesi[oó]n y (?:eliminar|quitar) (?:(?:este|el) )?dispositivo de confianza",re.I)
 _TRUSTED_TITLE = re.compile(
     r"(?:log out and remove|remove)(?: (?:this )?(?:trusted )?device)?"
     r"|(?:cerrar sesi[oó]n y )?(?:eliminar|quitar)(?: (?:este )?dispositivo(?: de confianza)?)?",re.I)
@@ -46,7 +49,20 @@ def prompt_title(node):
     return False
 
 
-def flat_confirmation(parent):
+def matches_prompt_row(labels,row):
+    """Reject the sessions list or a dialog naming another device."""
+    if any(_CURRENT.search(s) for s in labels):return False
+    services=[s for s in labels if SERVICE_TITLE.fullmatch(s.strip())]
+    if services and (not row or any(normalized(s)!=normalized(row["service"]) for s in services)):
+        return False
+    for label in labels:
+        parts=[normalized(part) for part in re.split(r"[·•]",label)]
+        if len(parts)>=3 and (not row or parts[:3]!=[normalized(row[k]) for k in ("device","os","sourceTime")]):
+            return False
+    return True
+
+
+def flat_confirmation(parent,row,trusted):
     """Chrome sometimes exposes only the text and footer under Document."""
     items=[node for node in parent.descendants() if node.element_info.control_type in {"Button","Text","Heading"}]
     # Require the actual individual-device explanation and a contiguous
@@ -56,18 +72,39 @@ def flat_confirmation(parent):
     if len(cancels)!=1:return False
     i=cancels[0]
     before=items[max(0,i-10):i]
-    titles=[k for k,node in enumerate(before) if node.element_info.control_type!="Button" and
-            normalized(node.element_info.name or "") in {"log out?","¿cerrar sesión?"}]
+    def is_title(node):
+        if node.element_info.control_type=="Button":return False
+        label=normalized(node.element_info.name or "")
+        return label in {"log out?","¿cerrar sesión?"} or (
+            trusted and label.endswith("?") and _TRUSTED_TITLE.fullmatch(label.strip("¿? ")))
+    titles=[k for k,node in enumerate(before) if is_title(node)]
+    # A Chrome heading may repeat its name in one child Text element.
+    if len(titles)==2:
+        first,second=(before[k] for k in titles)
+        if (second.parent()==first and first.element_info.control_type=="Heading" and
+                normalized(first.element_info.name)==normalized(second.element_info.name)):
+            titles=titles[:1]
     if len(titles)!=1:return False
     prompt=before[titles[0]:]
-    text=" ".join(normalized(n.element_info.name or "") for n in prompt)
-    if _BULK.search(text) or _CURRENT.search(text) or not _DETAIL.search(text):return False
+    names=[n.element_info.name or "" for n in prompt]
+    if not matches_prompt_row(names,row):return False
+    labels=[normalized(name) for name in names]
+    text=" ".join(labels[1:])
     if any(n.element_info.control_type=="Button" and normalized(n.element_info.name or "") not in _DISMISS|{""}
            for n in prompt):return False
     for node in items[i+1:i+4]:
         label=normalized(node.element_info.name or "")
         if node.element_info.control_type=="Button":
-            return node if label in {"log out","cerrar sesión"} and node.is_enabled() else False
+            combined=bool(_TRUSTED_SUBMIT.fullmatch(label))
+            if not node.is_enabled() or not (combined or label in {"log out","cerrar sesión"}):return False
+            # Chrome can use a short "Log out" button even when the heading
+            # explicitly says it also removes this device from the trusted list.
+            removal=combined or bool(_TRUSTED_LOGOUT.fullmatch(labels[0].strip("¿? ")))
+            if removal and not trusted:return False
+            if _BULK.search(_TRUSTED_LIST.sub("",text) if removal else text):return False
+            if not _DETAIL.search(text) and not (removal and _TRUSTED_LIST.search(text) and
+                    re.search(r"\b(?:(?:this|the) device|este dispositivo)\b",text)):return False
+            return node
         if label not in {"cancel","cancelar"}:return False
     return False
 
@@ -81,35 +118,29 @@ def confirmation(window,row=None,trusted=False):
     parent=cancels[0].parent()
     for _ in range(8):
         info=parent.element_info
-        if info.control_type=="Document":return flat_confirmation(parent)
+        if info.control_type=="Document":return flat_confirmation(parent,row,trusted)
         # Web dialogs can themselves have UIA control type Window. Stop at
         # the outer Chrome window, not at the inner modal.
         if parent==window or getattr(info,"class_name","")=="Chrome_WidgetWin_1":return False
         nodes=parent.descendants()
         labels=[info.name or ""]+[n.element_info.name or "" for n in nodes]
-        if any(_CURRENT.search(s) for s in labels):return False
-        # The dialog may repeat the selected application and device. A whole
-        # list, another app or a different device must not authorize a click.
-        services=[s for s in labels if SERVICE_TITLE.fullmatch(s.strip())]
-        if services and (not row or any(normalized(s)!=normalized(row["service"]) for s in services)):
-            return False
-        if row and any("·" in s and normalized(s.split("·")[0])!=normalized(row["device"])
-                       for s in labels if len(s.split("·"))>=3):
-            return False
+        if not matches_prompt_row(labels,row):return False
         buttons=[n for n in nodes if n.element_info.control_type=="Button" and n.is_enabled()]
         trusted_action=[b for b in buttons if _TRUSTED_SUBMIT.fullmatch(normalized(b.element_info.name or ""))]
-        if trusted_action and (not trusted or len(trusted_action)!=1):return False
+        titles=[info.name or ""]+[n.element_info.name or "" for n in nodes
+                if n.element_info.control_type in {"Text","Heading"} and n.parent().element_info.control_type!="Button"]
+        trusted_heading=any(_TRUSTED_LOGOUT.fullmatch(normalized(s).strip("¿?. ")) for s in titles)
+        removal=bool(trusted_action or trusted_heading)
+        if len(trusted_action)>1 or (removal and not trusted):return False
         # A singular trusted-device dialog can name the *list* being updated.
         # Never exempt a bulk action, even if its caption mentions trust.
         if any(_BULK.search(b.element_info.name or "") for b in buttons):return False
-        if any(_BULK.search(_TRUSTED_LIST.sub("",s) if trusted_action else s) for s in labels):return False
+        if any(_BULK.search(_TRUSTED_LIST.sub("",s) if removal else s) for s in labels):return False
         confirm=trusted_action+[b for b in buttons if _INDIVIDUAL.fullmatch(normalized(b.element_info.name or ""))]
-        described=individual_prompt(info.name or "") or any(prompt_title(n) for n in nodes)
+        described=trusted_heading or individual_prompt(info.name or "") or any(prompt_title(n) for n in nodes)
         if trusted_action:
             described=described or any(_TRUSTED_TITLE.fullmatch(normalized(t).strip("¿?. ")) or
-                                        _TRUSTED_LIST.search(t) for t in [info.name or ""]+
-                [n.element_info.name or "" for n in nodes if n.element_info.control_type in {"Text","Heading"} and
-                 n.parent().element_info.control_type!="Button"])
+                                        _TRUSTED_LIST.search(t) for t in titles)
         if len(confirm)==1 and described:
             others=[b for b in buttons if b is not confirm[0] and
                     normalized(b.element_info.name or "") not in {"cancel","cancelar"}]
@@ -217,7 +248,7 @@ class SessionRevoker:
             self.repo.acknowledge(accepted)
             if not accepted:break
         client.request("PUT","snapshots",{"snapshots":[{
-            "accountId":account_id,"capturedAt":state["capturedAt"],"closeVersion":3,
+            "accountId":account_id,"capturedAt":state["capturedAt"],"closeVersion":3,"shortTrustedLogout":True,
             **({"refreshedAt":state["refreshedAt"]} if state.get("refreshedAt") else {}),
             "sessions":[{"key":row["fingerprint"],"current":row["current"],
                          "ambiguous":row.get("ambiguousIdentity",False),"device":row.get("device","")}

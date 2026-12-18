@@ -163,7 +163,7 @@ class RevokerTests(unittest.TestCase):
         target.iface_invoke.Invoke.assert_called_once()
         confirm.iface_invoke.Invoke.assert_called_once()
 
-    def chrome_dialog(self,kind="Window",trusted=False,button="Log out",extra=""):
+    def chrome_dialog(self,kind="Window",trusted=False,button="Log out",extra="",*,title="Log out?",detail=None,echo=False):
         row={"service":"ChatGPT Web","device":"Computer","os":"windows",
              "sourceTime":"Dec 17, 2026 at 11:12 AM","current":False}
         if trusted:row.update(service="ChatGPT Android App",os="android",device="TestPhone")
@@ -183,7 +183,8 @@ class RevokerTests(unittest.TestCase):
         close=Element("Button","Close dialog");close.iface_invoke=Mock()
         cancel=Element("Button","Cancel");cancel.iface_invoke=Mock()
         body="This will immediately log out from your account. You’ll need to log in again to access your account on that device."
-        modal=[Element("Heading","Log out?"),close,Element("Text",body),Element("Text",extra)]
+        heading=Element("Heading",title,[Element("Text",title)] if echo else [])
+        modal=[heading,close,Element("Text",body if detail is None else detail),Element("Text",extra)]
         if kind=="flat":modal.extend([cancel,confirm])
         else:modal=[Element(kind,children=modal+[Element("Group",children=[cancel,confirm])])]
         def show():
@@ -214,6 +215,60 @@ class RevokerTests(unittest.TestCase):
                 root,doc,row,submit,other=self.chrome_dialog("Group",badge,button,extra)
                 self.assertEqual(request_individual_logout(root,row,pause=lambda _:None,dialog_root=doc),expected)
                 self.assertEqual(submit.iface_invoke.Invoke.call_count,int(expected))
+                for b in other:b.iface_invoke.Invoke.assert_not_called()
+
+    def test_trusted_device_title_with_short_log_out_button(self):
+        title="Log out and remove trusted device?"
+        detail=("This will log out the device and remove it from your trusted devices. "
+                "The device will no longer receive push notifications or be used to unlock your account.")
+        for kind in ("Window","Group","flat"):
+            for badge,extra,allowed in ((True,"",True),(False,"",False),
+                    (True,"Log out of all devices",False),(True,"Remove trusted devices",False),
+                    (True,"Current session",False),(True,"ChatGPT iOS App",False)):
+                with self.subTest(kind=kind,badge=badge,extra=extra):
+                    root,doc,row,submit,others=self.chrome_dialog(kind,badge,"Log out",extra,title=title,detail=detail)
+                    recheck=Mock(return_value=True)
+                    self.assertEqual(request_individual_logout(root,row,dialog_root=doc,pause=lambda _:None,recheck=recheck),allowed)
+                    self.assertEqual(recheck.call_count,int(allowed))
+                    self.assertEqual(submit.iface_invoke.Invoke.call_count,int(allowed))
+                    for b in others:b.iface_invoke.Invoke.assert_not_called()
+
+    def test_flat_trusted_confirmation_is_bound_to_the_selected_device(self):
+        for title,body,button in (
+            ("Log out?","This will log you out on that device and remove it from your trusted devices.","Log out and remove"),
+            ("Log out and remove trusted device?","This device will be removed from your trusted devices.","Log out and remove"),
+            ("¿Cerrar sesión y eliminar?","Se quitará este dispositivo de tus dispositivos de confianza.","Cerrar sesión y eliminar")):
+            with self.subTest(title=title):
+                root,doc,row,submit,other=self.chrome_dialog("flat",True,button,title=title,detail=body)
+                recheck=Mock(return_value=True)
+                self.assertTrue(request_individual_logout(root,row,dialog_root=doc,pause=lambda _:None,recheck=recheck))
+                recheck.assert_called_once()
+                submit.iface_invoke.Invoke.assert_called_once()
+                for b in other:b.iface_invoke.Invoke.assert_not_called()
+
+    def test_short_trusted_heading_may_have_a_repeated_accessible_caption(self):
+        title="Log out and remove trusted device?"
+        root,doc,row,submit,other=self.chrome_dialog("flat",True,title=title,echo=True,
+            detail="This will log out the device and remove it from your trusted devices.")
+        self.assertTrue(request_individual_logout(root,row,dialog_root=doc,pause=lambda _:None))
+        submit.iface_invoke.Invoke.assert_called_once()
+        for b in other:b.iface_invoke.Invoke.assert_not_called()
+
+    def test_flat_trusted_confirmation_refuses_unsafe_or_ambiguous_actions(self):
+        for mode in ("bulk","current","wrong_device","no_badge","list_only","other_action","renewed","stale","two_cancel"):
+            with self.subTest(mode=mode):
+                extra={"bulk":"Log out of all trusted devices","current":"Current session",
+                       "wrong_device":"AnotherPhone · android · Dec 17, 2026 at 11:12 AM"}.get(mode,"")
+                root,doc,row,submit,other=self.chrome_dialog("flat",mode!="no_badge",
+                    "Remove" if mode=="other_action" else "Log out and remove",extra,
+                    detail="Trusted devices" if mode=="list_only" else "This will log you out of this device and remove it from trusted devices.")
+                if mode=="two_cancel":
+                    duplicate=Element("Button","Cancel");duplicate.owner=doc;doc.children.append(duplicate)
+                def recheck():
+                    if mode=="stale":doc.children.pop()
+                    return mode!="renewed"
+                self.assertFalse(request_individual_logout(root,row,dialog_root=doc,pause=lambda _:None,recheck=recheck))
+                submit.iface_invoke.Invoke.assert_not_called()
                 for b in other:b.iface_invoke.Invoke.assert_not_called()
 
     def test_no_submit_after_renewal_or_dialog_change(self):
@@ -298,6 +353,7 @@ class RevokerTests(unittest.TestCase):
             self.run_revoker(document,repo,client)
         scan.assert_not_called()
         self.assertEqual(client.request.call_args_list[0].args[2]["snapshots"][0]["closeVersion"],3)
+        self.assertTrue(client.request.call_args_list[0].args[2]["snapshots"][0]["shortTrustedLogout"])
 
     def test_never_confirms_all_devices_or_an_expired_permission(self):
         document,row,target,confirm=self.fixture_dialog("Cerrar sesión en todos los dispositivos")

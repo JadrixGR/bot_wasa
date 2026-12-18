@@ -408,6 +408,7 @@ class SecurityObserver {
       if (refreshedAt && Date.parse(refreshedAt) > Date.parse(capturedAt)) fail("La recarga no puede ser posterior a la captura.");
       return { observerId: id, accountId: s.accountId, capturedAt, refreshedAt,
         closeVersion: [2,3].includes(s.closeVersion) ? s.closeVersion : 1,
+        shortTrustedLogout: s.closeVersion === 3 && s.shortTrustedLogout === true,
         sessions: s.sessions.map(x => ({ key: x.key, current: x.current, ambiguous: x.ambiguous === true, device: text(x.device, 100) })) };
     });
     this.change(d => { for (const s of normalized) {
@@ -581,12 +582,17 @@ class SecurityObserver {
           const refreshed = Date.parse(snapshot.refreshedAt);
           const upgraded = (existing.closeVersion || 0) < job.closeVersion &&
             (job.closeVersion === 3 || job.reason === "unrecognized_access" && existing.attempts >= 2);
+          // Permit one early retry of an unrecognized dialog on a capable
+          // worker. Keep protocol 3 so older servers still require a recheck.
+          const dialogUpgrade = snapshot.shortTrustedLogout && !existing.shortTrustedLogout &&
+            existing.state === "review" && existing.outcome === "dialog_unrecognized";
           const due = job.closeVersion === 3 && existing.retryAt && refreshed >= existing.retryAt;
           if (existing.state === "cancelled" && existing.attempts < 2 && !existing.retryAt) existing.state = "pending";
-          if (["review","cancelled"].includes(existing.state) && (upgraded || due) &&
+          if (["review","cancelled"].includes(existing.state) && (upgraded || dialogUpgrade || due) &&
               refreshed > (existing.claimedAt || 0) + CLOSE_PERMISSION_MS &&
               this.now() - refreshed <= 60000) {
             existing.closeVersion = job.closeVersion;
+            if (snapshot.shortTrustedLogout) existing.shortTrustedLogout = true;
             existing.device = job.device;
             delete existing.retryAt;
             existing.state = "pending";
@@ -646,6 +652,7 @@ class SecurityObserver {
       if (individualClose(j)) {
         const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === j.accountId);
         j.closeVersion = Math.max(j.closeVersion || 0, snapshot.closeVersion || 1);
+        if (snapshot.shortTrustedLogout) j.shortTrustedLogout = true;
       }
       this.audit(d,j.reason === "blocked_device" ? "blocked_device_close_claimed" :
         j.reason === "unrecognized_access" ? "unrecognized_access_close_claimed" : "session_expiry_claimed",id);

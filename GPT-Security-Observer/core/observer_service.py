@@ -87,7 +87,7 @@ class ObserverService:
         for account in accounts:
             state=self.repo.browser_state(account["id"])
             if account["enabled"] and state.get("status")=="OBSERVANDO":
-                snapshots.append({"accountId":account["id"],"capturedAt":state["capturedAt"],"closeVersion":3,
+                snapshots.append({"accountId":account["id"],"capturedAt":state["capturedAt"],"closeVersion":3,"shortTrustedLogout":True,
                                   **({"refreshedAt":state["refreshedAt"]} if state.get("refreshedAt") else {}),
                                   "sessions":[{"key":row["fingerprint"],"current":row["current"],"ambiguous":row.get("ambiguousIdentity",False),"device":row.get("device","")} for row in state["rows"]]})
         client.request("PUT", "snapshots", {"snapshots":snapshots})

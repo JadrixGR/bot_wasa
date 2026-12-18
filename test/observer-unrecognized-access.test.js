@@ -12,7 +12,7 @@ function setup(t, eventPatch = {}, rowPatch = {}) {
   hub.setAccounts(id, [{ id: "account01", alias: "GPT01", command: "/gpt01" }]);
   const current = { key: "a".repeat(64), current: true };
   const row = { key: "b".repeat(64), current: false, device: "Windows", ...rowPatch };
-  const snapshot = (rows = [row], refreshedAt = now, closeVersion = 1) => hub.setSnapshots(id, [{ accountId: "account01", closeVersion,
+  const snapshot = (rows = [row], refreshedAt = now, closeVersion = 1, shortTrustedLogout = false) => hub.setSnapshots(id, [{ accountId: "account01", closeVersion, shortTrustedLogout,
     capturedAt: new Date(now).toISOString(), ...(refreshedAt === null ? {} : { refreshedAt: new Date(refreshedAt).toISOString() }),
     sessions: [current, ...rows] }]);
   snapshot([]);
@@ -118,6 +118,38 @@ test("el nuevo observador recupera la sesión sin código y revalida antes de co
   assert.equal(hub.recheckRevocation(id,job.id,3).allowed,false);
   s.advance(360000); s.snapshot([s.row],s.now(),3);
   assert.equal(hub.revocations(id).length,0);
+});
+
+test("la nueva confirmación adelanta un solo reintento pendiente, tras recargar y revalidar", t => {
+  const s = setup(t, {}, {device:"TestPhone"}), {hub,id} = s;
+  s.advance(100); s.snapshot([s.row],s.now(),3);
+  const [job] = hub.revocations(id);
+  assert.equal(hub.claimRevocation(id,job.id).attempt,1);
+  hub.reportRevocation(id,job.id,"review","dialog_unrecognized",1);
+  const before = s.now();
+  s.advance(16000); s.snapshot([s.row],s.now(),3);
+  assert.equal(hub.revocations(id).length,0);
+  s.advance(1000); s.snapshot([s.row],before,3,true);
+  assert.equal(hub.revocations(id).length,0);
+  s.advance(1000); s.snapshot([s.row],s.now(),3,true);
+  assert.equal(hub.claimRevocation(id,job.id).attempt,2);
+  assert.equal(hub.recheckRevocation(id,job.id,2).allowed,true);
+  hub.reportRevocation(id,job.id,"review","dialog_unrecognized",2);
+  s.advance(20000); s.snapshot([s.row],s.now(),3,true);
+  assert.equal(hub.revocations(id).length,0);
+});
+
+test("la nueva confirmación respeta la espera de otros errores y las emisiones posteriores",t=>{
+  for (const outcome of ["row_unavailable","dialog_unrecognized"]) {
+    const s=setup(t), {hub,id}=s;
+    s.advance(100); s.snapshot([s.row],s.now(),3);
+    const [job]=hub.revocations(id);
+    hub.claimRevocation(id,job.id);
+    hub.reportRevocation(id,job.id,"review",outcome,1);
+    if (outcome==="dialog_unrecognized") s.emission();
+    s.advance(20000); s.snapshot([s.row],s.now(),3,true);
+    assert.equal(hub.claimRevocation(id,job.id).allowed,false);
+  }
 });
 
 test("una emisión tardía de cliente o propietario cancela el cierre antes de concederlo", t => {
