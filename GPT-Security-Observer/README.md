@@ -4,7 +4,7 @@ Administrador de Windows y observador independiente para cuentas propias autoriz
 
 ## Arranque y perfiles propios
 
-1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.13.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
+1. Para instalar en otra PC, ejecuta `GPT-Security-Observer-Instalador-1.0.14.exe` y sigue la guía incluida. Requiere Windows de 64 bits y Google Chrome; no requiere Python. Para compilar desde código, usa `scripts/install.ps1` con Python 3.13. El instalador de distribución se genera con `scripts/package.ps1` a partir de los ejecutables actualizados de `release/`.
 2. Abre `Administrador.exe`, agrega alias y correo en **Cuentas registradas**. El comando es el del autenticador del bot; deja vacío si todavía no quieres correlación.
 3. En **Recuperación local**, introduce la contraseña y la clave permanente Base32 del autenticador. Activa la recuperación si deseas que el programa intente entrar automáticamente. Un código temporal de seis dígitos no sirve como clave permanente.
 4. Pulsa **Iniciar observador**. El proceso abre un perfil de navegador exclusivo por cuenta habilitada, reutiliza su sesión y abre la pantalla oficial de sesiones activas. No requiere extensión ni utiliza los perfiles personales de Chrome.
@@ -72,7 +72,9 @@ La versión 1.0.13 revisa los cambios visibles sin esperar la siguiente recarga 
 
 Render puede autorizar un cierre individual al recibir la primera lectura estable y reciente de una sesión nueva sin envío compatible. Vuelve a comprobar la autorización antes de actuar. Se excluyen la sesión del observador, las referencias iniciales, los dispositivos ambiguos y los envíos pendientes.
 
-El observador solicita otra recarga tras actuar. El cierre se confirma cuando la fila ya no aparece en la lectura estable posterior. Si sigue presente, se permite un segundo intento con un permiso nuevo. Una actualización permite volver a revisar una vez los casos que agotaron sus intentos si aún coinciden. Una lectura interrumpida o una cuenta que requiere volver a iniciar sesión impiden garantizar el cierre.
+Desde 1.0.14, el observador identifica el cuadro individual de la fila y vuelve a consultar a Render antes de confirmar el cierre. Para dispositivos marcados como de confianza admite la acción [Cerrar sesión y eliminar](https://help.openai.com/es-419/articles/20001257-managing-active-sessions-in-chatgpt), que también quita la confianza al dispositivo seleccionado.
+
+Tras cada acción, el observador recarga la lista y confirma el cierre cuando la fila desaparece en una lectura estable. Si sigue visible, vuelve a intentarlo con un permiso nuevo. Render 4.10.14 comprueba de nuevo las órdenes pendientes por vencimiento o acceso sin código al recibir lecturas recientes de la versión 1.0.14. Si siguen fallando, espacia los intentos en intervalos de 5 minutos, 30 minutos, 2 horas y luego 6 horas. Cada intento requiere una recarga posterior al plazo y que la misma sesión siga cumpliendo las condiciones. Una lectura interrumpida o una cuenta sin iniciar sesión impiden verificar el cierre.
 
 ## Vencimientos y cierre individual
 

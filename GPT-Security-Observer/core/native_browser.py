@@ -512,7 +512,7 @@ class NativeBrowsers:
                                 last_poll=time.monotonic()
                                 self.health.healthy(aid)
                                 try:
-                                    verify_close=self.revoker.check(content_root,aid)
+                                    verify_close=self.revoker.check(content_root,aid,dialog_root=doc)
                                     stable_state=self.repo.browser_state(aid)
                                     requested_read.complete(stable_state,self.revoker.last_synchronized.get(aid)==stable_state.get("capturedAt"))
                                     if verify_close:

@@ -12,15 +12,26 @@ def normalized(value):return " ".join(value.split()).casefold()
 # The trusted-device prompt can have a longer title than the web-session
 # prompt. Accept only individual actions inside a newly opened confirmation.
 _INDIVIDUAL = re.compile(
-    r"(?:log out|sign out)(?: (?:of |from )?(?:(?:this|the) )?(?:trusted )?(?:device|session))?"
-    r"|cerrar sesi[oó]n(?: (?:en |de )(?:este dispositivo(?: de confianza)?|esta sesi[oó]n))?", re.I)
-_BULK = re.compile(r"\b(?:all|every|everywhere|other devices|tod[ao]s?|otros dispositivos)\b", re.I)
+    r"(?:log ?out|sign ?out)(?: of chatgpt)?(?: (?:of |on |from )?(?:(?:this|the) )?(?:trusted )?(?:device|session))?"
+    r"|cerrar (?:la )?sesi[oó]n(?: de chatgpt)?(?: (?:en |de )(?:este dispositivo(?: de confianza)?|esta sesi[oó]n))?", re.I)
+_BULK = re.compile(r"\b(?:all|every|everywhere|tod[ao]s?|devices|sessions|sesiones|dispositivos)\b", re.I)
+_CURRENT = re.compile(r"\b(?:current session|current device|sesión actual|dispositivo actual)\b", re.I)
+_TRUSTED_BADGE = re.compile(r"trusted device|dispositivo de confianza", re.I)
+_TRUSTED_SUBMIT = re.compile(r"log out and remove|cerrar sesi[oó]n y (?:eliminar|quitar)", re.I)
+_TRUSTED_LIST = re.compile(r"\b(?:trusted devices|dispositivos de confianza)\b",re.I)
+_TRUSTED_TITLE = re.compile(
+    r"(?:log out and remove|remove)(?: (?:this )?(?:trusted )?device)?"
+    r"|(?:cerrar sesi[oó]n y )?(?:eliminar|quitar)(?: (?:este )?dispositivo(?: de confianza)?)?",re.I)
+_DETAIL = re.compile(
+    r"\b(?:(?:log(?:ged)?|sign(?:ed)?) (?:you )?out|(?:cerrar[aá]?|cerrarás) (?:la |tu )?sesi[oó]n)\b"
+    r".{0,120}\b(?:(?:this|that) (?:trusted )?(?:device|session)|este dispositivo|ese dispositivo|esta sesi[oó]n)\b", re.I)
+_DISMISS = {"close", "close dialog", "close modal", "dismiss", "cerrar", "cerrar diálogo", "cerrar ventana", "×", "x"}
 
 
 def individual_prompt(label):
-    title=normalized(label).strip("¿?")
-    title=re.sub(r"^(?:are you sure you want to |seguro que quieres |estás seguro de que quieres )","",title)
-    return _INDIVIDUAL.fullmatch(title)
+    title=normalized(label).strip("¿?. ")
+    title=re.sub(r"^(?:are you sure you want to |do you want to |seguro que quieres |estás seguro de que quieres |quieres |deseas )","",title)
+    return bool(_INDIVIDUAL.fullmatch(title) or _DETAIL.search(title))
 
 
 def prompt_title(node):
@@ -35,7 +46,33 @@ def prompt_title(node):
     return False
 
 
-def confirmation(window):
+def flat_confirmation(parent):
+    """Chrome sometimes exposes only the text and footer under Document."""
+    items=[node for node in parent.descendants() if node.element_info.control_type in {"Button","Text","Heading"}]
+    # Require the actual individual-device explanation and a contiguous
+    # Cancel / Log out pair. Never pick a Log out from the underlying list.
+    cancels=[i for i,n in enumerate(items) if n.element_info.control_type=="Button"
+             and normalized(n.element_info.name or "") in {"cancel","cancelar"}]
+    if len(cancels)!=1:return False
+    i=cancels[0]
+    before=items[max(0,i-10):i]
+    titles=[k for k,node in enumerate(before) if node.element_info.control_type!="Button" and
+            normalized(node.element_info.name or "") in {"log out?","¿cerrar sesión?"}]
+    if len(titles)!=1:return False
+    prompt=before[titles[0]:]
+    text=" ".join(normalized(n.element_info.name or "") for n in prompt)
+    if _BULK.search(text) or _CURRENT.search(text) or not _DETAIL.search(text):return False
+    if any(n.element_info.control_type=="Button" and normalized(n.element_info.name or "") not in _DISMISS|{""}
+           for n in prompt):return False
+    for node in items[i+1:i+4]:
+        label=normalized(node.element_info.name or "")
+        if node.element_info.control_type=="Button":
+            return node if label in {"log out","cerrar sesión"} and node.is_enabled() else False
+        if label not in {"cancel","cancelar"}:return False
+    return False
+
+
+def confirmation(window,row=None,trusted=False):
     """Return a single, scoped logout action, or fail closed on other prompts."""
     cancels=[b for b in window.descendants(control_type="Button")
              if normalized(b.element_info.name or "") in {"cancel","cancelar"} and b.is_enabled()]
@@ -44,24 +81,47 @@ def confirmation(window):
     parent=cancels[0].parent()
     for _ in range(8):
         info=parent.element_info
-        if info.control_type in {"Window","Document"}:return False
+        if info.control_type=="Document":return flat_confirmation(parent)
+        # Web dialogs can themselves have UIA control type Window. Stop at
+        # the outer Chrome window, not at the inner modal.
+        if parent==window or getattr(info,"class_name","")=="Chrome_WidgetWin_1":return False
         nodes=parent.descendants()
-        labels=[info.name or ""]+[n.element_info.name or "" for n in nodes
-            if n.element_info.control_type in {"Text","Heading","Button","Group","Pane"}]
-        if any(_BULK.search(s) or SERVICE_TITLE.fullmatch(s.strip()) for s in labels):
+        labels=[info.name or ""]+[n.element_info.name or "" for n in nodes]
+        if any(_CURRENT.search(s) for s in labels):return False
+        # The dialog may repeat the selected application and device. A whole
+        # list, another app or a different device must not authorize a click.
+        services=[s for s in labels if SERVICE_TITLE.fullmatch(s.strip())]
+        if services and (not row or any(normalized(s)!=normalized(row["service"]) for s in services)):
+            return False
+        if row and any("·" in s and normalized(s.split("·")[0])!=normalized(row["device"])
+                       for s in labels if len(s.split("·"))>=3):
             return False
         buttons=[n for n in nodes if n.element_info.control_type=="Button" and n.is_enabled()]
-        confirm=[b for b in buttons if _INDIVIDUAL.fullmatch(normalized(b.element_info.name or ""))]
-        if len(confirm)==1 and (individual_prompt(info.name or "") or any(prompt_title(n) for n in nodes)):
+        trusted_action=[b for b in buttons if _TRUSTED_SUBMIT.fullmatch(normalized(b.element_info.name or ""))]
+        if trusted_action and (not trusted or len(trusted_action)!=1):return False
+        # A singular trusted-device dialog can name the *list* being updated.
+        # Never exempt a bulk action, even if its caption mentions trust.
+        if any(_BULK.search(b.element_info.name or "") for b in buttons):return False
+        if any(_BULK.search(_TRUSTED_LIST.sub("",s) if trusted_action else s) for s in labels):return False
+        confirm=trusted_action+[b for b in buttons if _INDIVIDUAL.fullmatch(normalized(b.element_info.name or ""))]
+        described=individual_prompt(info.name or "") or any(prompt_title(n) for n in nodes)
+        if trusted_action:
+            described=described or any(_TRUSTED_TITLE.fullmatch(normalized(t).strip("¿?. ")) or
+                                        _TRUSTED_LIST.search(t) for t in [info.name or ""]+
+                [n.element_info.name or "" for n in nodes if n.element_info.control_type in {"Text","Heading"} and
+                 n.parent().element_info.control_type!="Button"])
+        if len(confirm)==1 and described:
             others=[b for b in buttons if b is not confirm[0] and
-                    normalized(b.element_info.name or "") not in {"cancel","cancelar","close","cerrar"}]
-            return False if others else confirm[0]
+                    normalized(b.element_info.name or "") not in {"cancel","cancelar"}]
+            if len(others)>1:return False
+            if others and normalized(others[0].element_info.name or "") not in _DISMISS|{""}:return False
+            return confirm[0]
         if len(confirm)>1:return False
         parent=parent.parent()
     return False
 
 
-def find_close_target(document,row,allow_matching_duplicates=False):
+def find_close_target(document,row,allow_matching_duplicates=False,metadata=None):
     if row.get("current") or row.get("ambiguousIdentity") and not allow_matching_duplicates:return None
     required={normalized(row[key]) for key in ("service","device","os","sourceTime")}
     matches=[]
@@ -75,30 +135,62 @@ def find_close_target(document,row,allow_matching_duplicates=False):
         parts={normalized(p) for text in texts for p in re.split(r"[·•\n]",text) if p.strip()}
         if required<=parts and not re.search(r"Sesi[oó]n actual|Current session","\n".join(texts),re.I):
             buttons=[b for b in fragment if b.element_info.control_type=="Button" and b.is_enabled() and re.fullmatch(r"Cerrar sesi[oó]n|Log out|Sign out",(b.element_info.name or "").strip(),re.I)]
-            if len(buttons)==1:matches.append(buttons[0])
-    return matches[0] if len(matches)==1 or matches and allow_matching_duplicates else None
+            if len(buttons)==1:
+                trusted=any(_TRUSTED_BADGE.fullmatch(normalized(item.element_info.name or "")) for item in fragment)
+                matches.append((buttons[0],trusted))
+    if len(matches)!=1 and not (matches and allow_matching_duplicates):return None
+    if metadata is not None:metadata["trusted"]=matches[0][1]
+    return matches[0][0]
 
 
-def request_individual_logout(document,row,valid=lambda:True,pause=time.sleep,allow_matching_duplicates=False):
-    target=find_close_target(document,row,allow_matching_duplicates=allow_matching_duplicates)
-    if target is None or not valid():return False
-    window=target.top_level_parent()
-    if confirmation(window) is not None:return False
-    if not valid():return False
-    target.iface_invoke.Invoke()
+def invoke_control(button,alternate):
+    # On a later, separately authorized attempt, use the Windows accessibility
+    # default action if Chrome ignored Invoke. Never synthesize a screen click.
+    if alternate:
+        try:
+            from pywinauto import uia_defines
+            pattern=uia_defines.get_elem_interface(button.element_info.element,"LegacyIAccessible")
+        except Exception:
+            pattern=None
+        if pattern is not None:
+            pattern.DoDefaultAction()
+            return
+    button.iface_invoke.Invoke()
+
+
+def request_individual_logout(document,row,valid=lambda:True,pause=time.sleep,allow_matching_duplicates=False,
+                              recheck=lambda:True,alternate=False,diagnostic=None,dialog_root=None):
+    def failed(reason):
+        if diagnostic is not None:diagnostic["outcome"]=reason
+        return False
+    metadata={}
+    target=find_close_target(document,row,allow_matching_duplicates=allow_matching_duplicates,metadata=metadata)
+    if target is None:return failed("row_unavailable")
+    if not valid():return failed("permission_expired")
+    window=dialog_root if dialog_root is not None else target.top_level_parent()
+    if confirmation(window,row) is not None:return failed("dialog_unrecognized")
+    if not valid():return failed("permission_expired")
+    invoke_control(target,alternate)
     # The dialog may arrive late or render its buttons before the heading.
     for _ in range(12):
         pause(0.3)
-        if not valid():return False
-        button=confirmation(window)
+        if not valid():return failed("permission_expired")
+        button=confirmation(window,row,metadata["trusted"])
         if button:
-            if not valid():return False
-            button.iface_invoke.Invoke()
+            if not valid() or not recheck() or not valid():return failed("permission_expired")
+            # Keep the same button handle. Don't submit a replacement dialog.
+            if not button.is_enabled() or confirmation(window,row,metadata["trusted"])!=button:
+                return failed("button_unavailable")
+            if not valid():return failed("permission_expired")
+            invoke_control(button,alternate)
             return True
     # A direct logout can remove the row without a modal. A still-present
     # button is not a submission. Render must verify disappearance either way.
-    if confirmation(window) is not None or not valid():return False
-    return find_close_target(document,row,allow_matching_duplicates=allow_matching_duplicates) is None
+    if confirmation(window,row) is not None:return failed("dialog_unrecognized")
+    if not valid():return failed("permission_expired")
+    if find_close_target(document,row,allow_matching_duplicates=allow_matching_duplicates) is not None:
+        return failed("row_unchanged")
+    return True
 
 
 class SessionRevoker:
@@ -125,7 +217,7 @@ class SessionRevoker:
             self.repo.acknowledge(accepted)
             if not accepted:break
         client.request("PUT","snapshots",{"snapshots":[{
-            "accountId":account_id,"capturedAt":state["capturedAt"],"closeVersion":2,
+            "accountId":account_id,"capturedAt":state["capturedAt"],"closeVersion":3,
             **({"refreshedAt":state["refreshedAt"]} if state.get("refreshedAt") else {}),
             "sessions":[{"key":row["fingerprint"],"current":row["current"],
                          "ambiguous":row.get("ambiguousIdentity",False),"device":row.get("device","")}
@@ -137,7 +229,7 @@ class SessionRevoker:
         model=normalized(str(job.get("blockedDevice") or ""))
         return bool(model) and job.get("reason")=="blocked_device" and normalized(str(row.get("device") or ""))==model
 
-    def check(self,document,account_id):
+    def check(self,document,account_id,dialog_root=None):
         if not self.can_act(account_id):return
         state=self.repo.browser_state(account_id)
         if state.get("status")!="OBSERVANDO":return
@@ -156,9 +248,14 @@ class SessionRevoker:
             blocked=job.get("reason")=="blocked_device"
             target=find_close_target(document,rows[0],allow_matching_duplicates=blocked) if len(rows)==1 and (not blocked or self.matches_blocked_device(rows[0],job)) else None
             if target is None:
-                client.request("POST",f"revocations/{job['id']}/result",{"state":"review"})
+                client.request("POST",f"revocations/{job['id']}/result",{"state":"review",**({} if blocked else {"outcome":"row_unavailable"})})
                 self.repo.set_state("browser_diagnostic_"+account_id,"Cierre individual pendiente de revisión: no se pudo identificar el dispositivo autorizado")
                 continue
+            try:
+                target.iface_scroll_item.ScrollIntoView()
+            except Exception:
+                pass  # Some versions of Chrome don't implement ScrollItem.
+            if not self.can_act(account_id):return
             permission=client.request("POST",f"revocations/{job['id']}/claim",{})
             if not self.can_act(account_id):return
             if not permission.get("allowed"):continue
@@ -169,16 +266,29 @@ class SessionRevoker:
                 client.request("POST",f"revocations/{job['id']}/result",{"state":"review"})
                 self.repo.set_state("browser_diagnostic_"+account_id,"Cierre pendiente de revisión: el permiso no coincide con el dispositivo identificado")
                 continue
-            if permission.get("validUntil",0)<=time.time()*1000:continue
+            attempt=permission.get("attempt")
+            tag={} if attempt is None else {"attempt":attempt}
+            def recheck():
+                if attempt is None:return True  # legacy server or blocked model
+                return client.request("POST",f"revocations/{job['id']}/recheck",tag).get("allowed") is True
+            diagnostic={}
             # request_individual_logout rebinds the exact row after the claim.
-            if not request_individual_logout(document,rows[0],valid=lambda:self.can_act(account_id) and permission["validUntil"]>time.time()*1000,allow_matching_duplicates=blocked):
+            try:
+                submitted=request_individual_logout(document,rows[0],
+                    valid=lambda:self.can_act(account_id) and permission.get("validUntil",0)>time.time()*1000,
+                    allow_matching_duplicates=blocked,recheck=recheck,alternate=bool(job.get("attempts",0)%2),
+                    diagnostic=diagnostic,dialog_root=dialog_root)
+            except Exception:
+                submitted=False
+                diagnostic["outcome"]="action_failed"
+            if not submitted:
                 if not self.can_act(account_id):return
-                if job.get("reason")=="unrecognized_access":
-                    client.request("POST",f"revocations/{job['id']}/result",{"state":"awaiting_confirmation","outcome":"unconfirmed_ui"})
+                if not blocked:
+                    client.request("POST",f"revocations/{job['id']}/result",{"state":"awaiting_confirmation",**tag,**diagnostic})
                     self.repo.log("No se confirmó la acción individual en Chrome. Se comprobará con una recarga.")
                     return True
                 client.request("POST",f"revocations/{job['id']}/result",{"state":"review"});continue
-            client.request("POST",f"revocations/{job['id']}/result",{"state":"awaiting_confirmation"})
+            client.request("POST",f"revocations/{job['id']}/result",{"state":"awaiting_confirmation",**tag})
             reason="dispositivo bloqueado" if blocked else "acceso sin código" if job.get("reason")=="unrecognized_access" else "vencimiento"
             self.repo.log("Cierre individual solicitado por "+reason+". Falta confirmar con una lectura posterior.")
             self.repo.set_state("sync_now",True)

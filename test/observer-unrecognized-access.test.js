@@ -100,6 +100,26 @@ test("recupera una orden antigua en revisión solo una vez por actualización co
   assert.equal(hub.claimRevocation(id, job.id).allowed, false);
 });
 
+test("el nuevo observador recupera la sesión sin código y revalida antes de confirmar", t => {
+  const s = setup(t), { hub, id } = s;
+  s.advance(100); s.snapshot([s.row],s.now(),2);
+  const [job]=hub.revocations(id);
+  for (let i=0;i<2;i++) {
+    hub.claimRevocation(id,job.id);
+    hub.reportRevocation(id,job.id,"awaiting_confirmation","unconfirmed_ui");
+    s.advance(15000); s.snapshot([s.row],s.now(),2);
+  }
+  assert.equal(hub.revocations(id).length,0);
+  s.advance(20000); s.snapshot([s.row],s.now(),3);
+  const permission=hub.claimRevocation(id,job.id);
+  assert.equal(permission.attempt,3);
+  assert.equal(hub.recheckRevocation(id,job.id,3).allowed,true);
+  s.emission();
+  assert.equal(hub.recheckRevocation(id,job.id,3).allowed,false);
+  s.advance(360000); s.snapshot([s.row],s.now(),3);
+  assert.equal(hub.revocations(id).length,0);
+});
+
 test("una emisión tardía de cliente o propietario cancela el cierre antes de concederlo", t => {
   const s = setup(t); s.ready();
   const [job] = s.hub.revocations(s.id); assert.ok(job);

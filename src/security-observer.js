@@ -15,6 +15,11 @@ const DEFAULT_BLOCKED_DEVICES = ["CRT-LX3", "23100RN82L"];
 const TECHNICAL_EVENTS = new Set(["fuente_no_disponible", "observador_sin_sesion"]);
 const TECHNICAL_DEBOUNCE_MS = 10 * 60000;
 const CLOSE_PERMISSION_MS = 10000;
+// Older jobs omit reason for a membership expiry.
+const individualClose = job => job.reason === "unrecognized_access" || (!job.reason && !!job.revision);
+const closeOutcomes = new Set(["unconfirmed_ui", "row_unavailable", "dialog_unrecognized",
+  "permission_expired", "button_unavailable", "action_failed", "row_unchanged"]);
+const retryDelay = attempts => [300000, 1800000, 7200000, 21600000][Math.min(3, Math.max(0, attempts - 2))];
 // Only a new page loaded after the action can confirm it or justify a retry.
 const verificationMark = job => (job.resultAt || job.claimedAt) + 1;
 const CORRELATION_BRIEF = {
@@ -383,7 +388,7 @@ class SecurityObserver {
         if (candidate) requestRead(account.id, candidate.notBefore, snapshot);
       }
       for (const job of this.data.revocations.filter(j => j.observerId === id && j.accountId === account.id &&
-        j.reason === "unrecognized_access" && j.state === "executing")) {
+        individualClose(j) && j.state === "executing")) {
         const mark = verificationMark(job);
         requestRead(account.id, mark, snapshot);
         if (Date.parse(snapshot.refreshedAt) >= mark && snapshot.sessions.some(row => row.key === job.sessionKey))
@@ -402,7 +407,7 @@ class SecurityObserver {
       const capturedAt = utc(s.capturedAt), refreshedAt = s.refreshedAt ? utc(s.refreshedAt) : null;
       if (refreshedAt && Date.parse(refreshedAt) > Date.parse(capturedAt)) fail("La recarga no puede ser posterior a la captura.");
       return { observerId: id, accountId: s.accountId, capturedAt, refreshedAt,
-        closeVersion: s.closeVersion === 2 ? 2 : 1,
+        closeVersion: [2,3].includes(s.closeVersion) ? s.closeVersion : 1,
         sessions: s.sessions.map(x => ({ key: x.key, current: x.current, ambiguous: x.ambiguous === true, device: text(x.device, 100) })) };
     });
     this.change(d => { for (const s of normalized) {
@@ -416,19 +421,20 @@ class SecurityObserver {
       d.notices = d.notices.filter(n => n.state !== "pending" || n.observerId !== id || n.accountId !== s.accountId || !recoveredTypes.has(n.technicalType));
       this.reconcileGrants(d, old);
       for (const job of d.revocations.filter(j=>j.observerId===id && j.accountId===s.accountId && j.state==="executing")) {
-        if (job.reason === "unrecognized_access") {
+        if (individualClose(job)) {
           if (!(Date.parse(s.refreshedAt) >= verificationMark(job))) continue;
           const remaining = s.sessions.find(session => session.key === job.sessionKey);
           if (remaining?.current || remaining?.ambiguous) { job.state = "cancelled"; continue; }
-          if (!remaining) {
+          if (remaining) continue;
+          if (job.reason === "unrecognized_access") {
             job.state = "confirmed"; job.confirmedAt = new Date(this.now()).toISOString();
             this.audit(d, "unrecognized_access_closed", id);
             const account = observer.accounts.find(a => a.id === s.accountId);
             this.notice(d, id, ["🚫 ACCESO SIN CÓDIGO REGISTRADO CERRADO", `Cuenta: ${account?.alias || "Desconocida"}`,
               `Dispositivo: ${job.device || "no identificado"}`, `Acceso: ${noticeTime(job.occurredAt, false)}`,
               `Cierre confirmado: ${noticeTime(this.now())}`, "WhatsApp: no identificado"].join("\n"));
+            continue;
           }
-          continue;
         }
         if (job.reason === "blocked_device") {
           if (Date.parse(s.capturedAt) <= job.claimedAt) continue;
@@ -549,8 +555,10 @@ class SecurityObserver {
             state: "pending", createdAt: this.now(), attempts: 0 });
           continue;
         }
-        const event=this.data.events.find(e=>e.observerId===id && e.accountId===account.id && e.sessionKey===session.key && e.match?.memberId);
+        const event=this.data.events.find(e=>e.observerId===id && e.accountId===account.id && e.sessionKey===session.key && e.match?.memberId &&
+          e.source==="browser" && !e.simulated && e.eventType==="sesion_nueva" && e.commandAtReceipt===account.command);
         if (!event) continue;
+        if (this.data.technicalConditions.some(c => c.observerId === id && c.accountId === account.id)) continue;
         const match=this.correlation(event,account);
         if (!match.memberId || match.memberId!==event.match.memberId) continue;
         if (Date.parse(match.sourceInterval?.end) > this.now()) continue;
@@ -558,25 +566,31 @@ class SecurityObserver {
         if (!membership?.expired) continue;
         const jobId=hash([id,account.id,session.key,membership.revision].join(":"));
         candidates.push({id:jobId,observerId:id,accountId:account.id,command:account.command,sessionKey:session.key,memberId:event.match.memberId,
-          expiryDate:membership.expiryDate,revision:membership.revision,state:"pending",createdAt:this.now(),attempts:0});
+          expiryDate:membership.expiryDate,revision:membership.revision,device:session.device,closeVersion:snapshot.closeVersion || 1,
+          state:"pending",createdAt:this.now(),attempts:0});
       }
     }
     this.change(d=>{
       for (const job of candidates) {
         const existing = d.revocations.find(old => old.id === job.id);
         if (!existing) d.revocations.push(job);
-        else if (job.reason === "unrecognized_access") {
-          if (existing.state === "cancelled" && existing.attempts < 2) existing.state = "pending";
-          // A previous release could leave an exact match parked in review
-          // indefinitely. Permit one recovery per upgrade, never per poll.
+        else if (individualClose(job)) {
           const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === job.accountId);
-          if (existing.state === "review" && existing.attempts >= 2 &&
-              (existing.closeVersion || 0) < job.closeVersion &&
-              Date.parse(snapshot.refreshedAt) > existing.claimedAt + CLOSE_PERMISSION_MS &&
-              this.now() - Date.parse(snapshot.refreshedAt) <= 60000) {
+          // Only the currently eligible candidate (same revision/association or
+          // same unrecognized event) can be retried. Never replay the old queue.
+          const refreshed = Date.parse(snapshot.refreshedAt);
+          const upgraded = (existing.closeVersion || 0) < job.closeVersion &&
+            (job.closeVersion === 3 || job.reason === "unrecognized_access" && existing.attempts >= 2);
+          const due = job.closeVersion === 3 && existing.retryAt && refreshed >= existing.retryAt;
+          if (existing.state === "cancelled" && existing.attempts < 2 && !existing.retryAt) existing.state = "pending";
+          if (["review","cancelled"].includes(existing.state) && (upgraded || due) &&
+              refreshed > (existing.claimedAt || 0) + CLOSE_PERMISSION_MS &&
+              this.now() - refreshed <= 60000) {
             existing.closeVersion = job.closeVersion;
+            existing.device = job.device;
+            delete existing.retryAt;
             existing.state = "pending";
-            this.audit(d, "unrecognized_access_rechecked", id);
+            this.audit(d, job.reason ? "unrecognized_access_rechecked" : "session_expiry_rechecked", id);
           }
         }
       }
@@ -584,19 +598,22 @@ class SecurityObserver {
         if (!candidates.some(c=>c.id===job.id)) {
           // A parallel sync can upload the DOM after the click but before
           // reloading. Missing there is neither confirmation nor cancellation.
-          if (job.state === "executing" && job.reason === "unrecognized_access") {
+          if (job.state === "executing" && individualClose(job)) {
             const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === job.accountId);
             if (observer.accounts.some(a => a.id === job.accountId && a.enabled && a.command === job.command) &&
                 snapshot && !(Date.parse(snapshot.refreshedAt) >= verificationMark(job)) &&
-                !snapshot.sessions.some(s => s.key === job.sessionKey && (s.current || s.ambiguous))) continue;
+                !snapshot.sessions.some(s => s.key === job.sessionKey)) continue;
           }
           job.state="cancelled";
         }
-        else if (job.state === "executing" && job.reason === "unrecognized_access") {
+        else if (job.state === "executing" && individualClose(job)) {
           const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === job.accountId);
           if (!(Date.parse(snapshot.refreshedAt) >= Math.max(verificationMark(job), job.claimedAt + CLOSE_PERMISSION_MS + 1))) continue;
           job.state = job.attempts < 2 ? "pending" : "review";
-          if (job.state === "review") this.revocationReviewNotice(d, job);
+          if (job.state === "review") {
+            job.retryAt = this.now() + retryDelay(job.attempts);
+            this.revocationReviewNotice(d, job);
+          }
         }
         else if (job.state==="executing" && this.now()-job.claimedAt>120000) {
           job.state=job.attempts<2 ? "pending" : "review";
@@ -604,7 +621,9 @@ class SecurityObserver {
       }
       d.revocations=d.revocations.filter(j=>["pending","executing","review"].includes(j.state) || this.now()-j.createdAt<180*86400000);
     });
-    return this.data.revocations.filter(j=>j.observerId===id && j.state==="pending").map(({observerId,command,...j})=>j);
+    return this.data.revocations.filter(j=>j.observerId===id && j.state==="pending")
+      .sort((a,b) => a.attempts-b.attempts || b.createdAt-a.createdAt)
+      .map(({observerId,command,...j})=>j);
   }
   claimRevocation(id,jobId) {
     // Refresh the existing paid record immediately before allowing the UI action.
@@ -624,38 +643,57 @@ class SecurityObserver {
       j.state="executing";j.attempts++;j.claimedAt=this.now();
       delete j.resultAt;
       delete j.outcome;
-      if (j.reason === "unrecognized_access") {
+      if (individualClose(j)) {
         const snapshot = d.snapshots.find(s => s.observerId === id && s.accountId === j.accountId);
         j.closeVersion = Math.max(j.closeVersion || 0, snapshot.closeVersion || 1);
       }
       this.audit(d,j.reason === "blocked_device" ? "blocked_device_close_claimed" :
         j.reason === "unrecognized_access" ? "unrecognized_access_close_claimed" : "session_expiry_claimed",id);
       permission = {allowed:true,sessionKey:j.sessionKey,accountId:j.accountId,validUntil:this.now()+CLOSE_PERMISSION_MS,
+        ...(individualClose(j) && j.closeVersion===3 ? {attempt:j.attempts} : {}),
         ...(j.reason === "unrecognized_access" ? { reason: j.reason } : {}),
         ...(j.reason === "blocked_device" ? {reason:j.reason,blockedDevice:j.blockedDevice,countBefore:j.countBefore,ambiguous:j.ambiguous} : {})};
     });
     return permission || {allowed:false};
   }
-  reportRevocation(id,jobId,state,outcome) {
+  recheckRevocation(id,jobId,attempt) {
+    // Recompute both the live paid record and the evidence just before
+    // submitting a browser confirmation. Never extend a permission here.
+    this.revocations(id);
+    const j=this.data.revocations.find(x=>x.id===jobId && x.observerId===id);
+    if (!j || !individualClose(j) || j.state!=="executing" || j.attempts!==attempt || j.resultAt ||
+        this.now()>=j.claimedAt+CLOSE_PERMISSION_MS) return {allowed:false};
+    // Do not reauthorize a missing row while waiting for a fresh page.
+    const snapshot=this.data.snapshots.find(s=>s.observerId===id && s.accountId===j.accountId);
+    return {allowed:!!snapshot?.sessions.some(s=>s.key===j.sessionKey && !s.current && !s.ambiguous)};
+  }
+  reportRevocation(id,jobId,state,outcome,attempt) {
     if (!["awaiting_confirmation","review","cancelled"].includes(state)) fail("Resultado inválido.");
     this.change(d=>{
       const job=d.revocations.find(j=>j.id===jobId && j.observerId===id);
       if (!job) fail("Operación no encontrada.",404);
       if (!["pending","executing"].includes(job.state)) return;
+      if (attempt != null && (job.state !== "executing" || attempt !== job.attempts)) return;
       if (state === "awaiting_confirmation") {
-        if (job.reason === "unrecognized_access" && job.state === "executing") {
+        if (individualClose(job) && job.state === "executing") {
           job.resultAt ||= this.now();
-          if (outcome === "unconfirmed_ui") job.outcome = "unconfirmed_ui";
+          if (closeOutcomes.has(outcome)) job.outcome = outcome;
         }
         return;
       }
       job.state=state;
-      if (state==="review") this.revocationReviewNotice(d, job);
+      if (state==="review") {
+        if (individualClose(job)) {
+          job.retryAt = this.now() + retryDelay(job.attempts);
+          if (closeOutcomes.has(outcome)) job.outcome = outcome;
+        }
+        this.revocationReviewNotice(d, job);
+      }
     });
     return {ok:true};
   }
   revocationReviewNotice(d, job) {
-    if (job.reason === "unrecognized_access") {
+    if (individualClose(job)) {
       if (job.reviewNotifiedAt || job.attempts > 2) return;
       job.reviewNotifiedAt = this.now();
     }
@@ -663,10 +701,11 @@ class SecurityObserver {
     this.notice(d, job.observerId, [job.reason === "blocked_device" ? "⚠️ CIERRE DE DISPOSITIVO BLOQUEADO PENDIENTE" :
       job.reason === "unrecognized_access" ? "⚠️ CIERRE DE ACCESO SIN CÓDIGO PENDIENTE" : "⚠️ CIERRE POR VENCIMIENTO PENDIENTE",
       `Cuenta: ${account?.alias || "Desconocida"}`, ...(job.reason === "blocked_device" ? [`Modelo: ${job.blockedDevice}`] : []),
-      ...(job.reason === "unrecognized_access" ? [`Dispositivo: ${job.device || "no identificado"}`] : []),
+      ...(individualClose(job) ? [`Dispositivo: ${job.device || "no identificado"}`] : []),
       memberBrief(account && this.sessionMember(job.observerId, account, { key: job.sessionKey, ambiguous: job.ambiguous }, d)),
       `Revisión: ${noticeTime(this.now())}`, job.outcome === "unconfirmed_ui"
-        ? "Chrome no confirmó la acción. Revisa el dispositivo." : "Cierre sin confirmar. Revisa el historial."].join("\n"));
+        ? "Chrome no confirmó la acción. Revisa el dispositivo." : job.closeVersion === 3
+          ? "Se reintentará si sigue activo y corresponde cerrarlo." : "Cierre sin confirmar. Revisa el historial."].join("\n"));
   }
   recordEmission(ownerId, event) {
     if (ownerId !== "owner") return;
@@ -857,7 +896,8 @@ class SecurityObserver {
     });
     router.get("/revocations",device,(req,res)=>res.json({jobs:this.revocations(req.observer.id)}));
     router.post("/revocations/:id/claim",device,(req,res)=>res.json(this.claimRevocation(req.observer.id,req.params.id)));
-    router.post("/revocations/:id/result",device,(req,res)=>res.json(this.reportRevocation(req.observer.id,req.params.id,req.body.state,req.body.outcome)));
+    router.post("/revocations/:id/recheck",device,(req,res)=>res.json(this.recheckRevocation(req.observer.id,req.params.id,req.body.attempt)));
+    router.post("/revocations/:id/result",device,(req,res)=>res.json(this.reportRevocation(req.observer.id,req.params.id,req.body.state,req.body.outcome,req.body.attempt)));
     router.get("/accounts", (req, res) => res.json(req.observer ? req.observer.accounts : this.publicStatus().flatMap(o => o.accounts)));
     router.get("/catalog", admin, (_req, res) => res.json(this.getCatalog()));
     router.post("/events", device, (req, res) => res.json(this.events(req.observer.id, req.body.events)));

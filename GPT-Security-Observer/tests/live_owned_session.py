@@ -14,8 +14,8 @@ from core.session_revoker import SessionRevoker,find_close_target,request_indivi
 
 def install_probe():
     original=SessionRevoker.check
-    def check(self,document,account_id):
-        original(self,document,account_id)
+    def check(self,document,account_id,dialog_root=None):
+        if original(self,document,account_id,dialog_root=dialog_root):return True
         test=self.repo.state("local_closure_test",{})
         if account_id!=test.get("controller") or test.get("phase") in {"complete","failed"}:return
         accounts={a["id"]:a for a in self.repo.accounts()}
