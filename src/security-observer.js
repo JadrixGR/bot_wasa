@@ -11,7 +11,7 @@ const { prepareAccountHandoff, publicPlan, isTransferredGrant, applyHandoffEvide
 
 const EXPECTED_SENDER = "51918511721";
 const RECIPIENT = "51921444991";
-const DEFAULT_BLOCKED_DEVICES = ["CRT-LX3", "23100RN82L"];
+const LEGACY_BLOCKED_DEVICES = ["CRT-LX3", "23100RN82L"];
 const TECHNICAL_EVENTS = new Set(["fuente_no_disponible", "observador_sin_sesion"]);
 const TECHNICAL_DEBOUNCE_MS = 10 * 60000;
 const CLOSE_PERMISSION_MS = 10000;
@@ -79,7 +79,7 @@ class SecurityObserver {
     this.data.grants ||= [];
     this.data.revocations ||= [];
     this.data.handoffs ||= [];
-    this.data.policies ||= { blockedDevices: [...DEFAULT_BLOCKED_DEVICES] };
+    this.data.policies ||= { version: 2, blockedDevices: [] };
     this.data.technicalConditions ||= [];
     this.data.technicalNotifications ||= [];
     // Older bots did not record other administrators' code deliveries. Apply
@@ -94,6 +94,13 @@ class SecurityObserver {
       this.technicalCondition(this.data, this.data.events.find(e => e.id === notice.eventId && e.observerId === notice.observerId));
     }
     this.reconcileGrants(this.data);
+    // Retire the old built-in list once. Keep custom lists and any later
+    // explicit choice by the owner, even if it matches the original pair.
+    const policy = this.data.policies;
+    if (policy.version == null && policy.blockedDevices.length === LEGACY_BLOCKED_DEVICES.length &&
+        LEGACY_BLOCKED_DEVICES.every(model => policy.blockedDevices.includes(model))) {
+      this.setPolicies({ blockedDevices: [] });
+    }
   }
   change(fn) {
     const next = structuredClone(this.data);
@@ -111,7 +118,14 @@ class SecurityObserver {
     if (!Array.isArray(input?.blockedDevices) || input.blockedDevices.length > 50) fail("Lista de dispositivos inválida.");
     const blockedDevices = [...new Set(input.blockedDevices.map(deviceModel))];
     if (blockedDevices.some(model => !model)) fail("El modelo no puede estar vacío.");
-    this.change(d => { d.policies = { blockedDevices }; this.audit(d, "blocked_device_policy_changed", null); });
+    this.change(d => {
+      d.policies = { ...d.policies, version: 2, blockedDevices };
+      for (const job of d.revocations) {
+        if (job.reason === "blocked_device" && !blockedDevices.includes(job.blockedDevice) &&
+            ["pending", "executing", "review"].includes(job.state)) job.state = "cancelled";
+      }
+      this.audit(d, "blocked_device_policy_changed", null);
+    });
     return this.policies();
   }
   sessionMember(observerId, account, session, d = this.data) {

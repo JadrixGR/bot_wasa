@@ -8,11 +8,14 @@ const path = require("node:path");
 const express = require("express");
 const { SecurityObserver } = require("../src/security-observer");
 
-function setup(t, command = "/gpt01") {
+const models = ["CRT-LX3", "23100RN82L"];
+
+function setup(t, command = "/gpt01", blockedDevices = models) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gso-blocked-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   let now = Math.floor((Date.now() - 7200000) / 60000) * 60000;
   const hub = new SecurityObserver({ directory, now: () => now, getBot: () => null });
+  if (blockedDevices) hub.setPolicies({ blockedDevices });
   const registered = hub.register("PC de prueba");
   hub.setAccounts(registered.observerId, [{ id: "account01", alias: "GPT01", command }]);
   const current = { key: "a".repeat(64), current: true, device: "Windows" };
@@ -20,6 +23,33 @@ function setup(t, command = "/gpt01") {
     advance: (milliseconds = 1000) => { now += milliseconds; },
     snapshot: sessions => hub.setSnapshots(registered.observerId, [{ accountId: "account01", capturedAt: new Date(now).toISOString(), sessions: [current, ...sessions] }]) };
 }
+
+test("un observador nuevo empieza sin bloqueos por modelo", t => {
+  const {hub,id,snapshot} = setup(t, "", null);
+  assert.deepEqual(hub.policies(), {blockedDevices: []});
+  snapshot(models.map((device,i) => ({key:String(i).repeat(64), device, current:false})));
+  assert.deepEqual(hub.revocations(id), []);
+});
+
+test("retira la lista heredada y cancela solo los cierres abiertos por modelo una vez", t => {
+  const {hub,id,now} = setup(t, "", null);
+  const reopen = () => new SecurityObserver({directory:path.dirname(hub.file), now, getBot:()=>null});
+  hub.change(d => {
+    d.policies = {blockedDevices: [...models]};
+    d.revocations = ["pending","review","executing","confirmed"].map((state,i) =>
+      ({id:String(i),observerId:id,reason:"blocked_device",blockedDevice:models[i%2],state}));
+    d.revocations.push({reason:"unrecognized_access",state:"pending"},{revision:"membership",state:"review"});
+  });
+  const migrated = reopen();
+  assert.deepEqual(migrated.policies(), {blockedDevices:[]});
+  assert.deepEqual(migrated.data.revocations.map(j=>j.state), ["cancelled","cancelled","cancelled","confirmed","pending","review"]);
+  assert.deepEqual(migrated.data.observers,hub.data.observers);
+  assert.deepEqual(reopen().policies(), {blockedDevices:[]});
+  migrated.setPolicies({blockedDevices:models});
+  assert.deepEqual(reopen().policies(), {blockedDevices:models});
+  hub.change(d=>{ d.policies={blockedDevices:["TEST-PHONE"]}; });
+  assert.deepEqual(reopen().policies(), {blockedDevices:["TEST-PHONE"]});
+});
 
 test("bloquea únicamente los modelos exactos también en la lectura inicial sin miembro ni comando", t => {
   const state = setup(t, "");

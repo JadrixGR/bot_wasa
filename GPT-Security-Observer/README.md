@@ -16,7 +16,7 @@ El programa utiliza Google Chrome y la accesibilidad de Windows, sin extensión 
 
 ## Bloqueos y avisos técnicos
 
-La política de Render incluye los modelos `CRT-LX3` y `23100RN82L`. **Bloqueos** muestra la lista sincronizada. Se aplica a cualquier sesión que muestre exactamente uno de esos modelos, incluso en la referencia inicial; nunca a la sesión actual del observador. Cada cierre se ejecuta individualmente y requiere confirmación mediante una lectura posterior. La notificación incluye el miembro y su WhatsApp únicamente cuando existe una asociación probable única; en caso contrario indica que no se identificó al miembro.
+La lista de modelos bloqueados empieza vacía. **Bloqueos** muestra la lista sincronizada con Render. Si el propietario agrega un modelo, el bloqueo se aplica a las sesiones que coincidan exactamente con él, incluida la referencia inicial. Se excluye la sesión actual del observador. Al quitar un modelo se cancelan las órdenes de cierre pendientes por ese bloqueo. Los controles de vencimiento y acceso sin código siguen activos.
 
 `fuente_no_disponible` significa que el observador no pudo leer la pantalla, no que un cliente haya iniciado sesión o pedido un código. La notificación técnica espera tres minutos de interrupción sostenida, se cancela si vuelve una lectura válida y no se repite durante el mismo episodio. Entre episodios del mismo tipo se exige un mínimo de diez minutos. La pérdida de la propia sesión del observador tiene un aviso separado. Todos estos eventos se conservan en el historial; las alertas de accesos nuevos y bloqueos mantienen su tratamiento independiente.
 

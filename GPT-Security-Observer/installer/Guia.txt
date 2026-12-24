@@ -89,9 +89,9 @@ sin usar únicamente porque pasó el tiempo. Se mantienen los límites de uno,
 dos o más dispositivos configurados para cada miembro.
 
 BLOQUEOS DE DISPOSITIVOS
-Los modelos CRT-LX3 y 23100RN82L están configurados como bloqueados. El bloqueo
-se aplica a las sesiones de esos modelos, no solamente a un miembro concreto.
-Cuando el observador detecta una sesión de uno de esos modelos, solicita su
+La lista de bloqueos empieza vacía y se sincroniza con Render. Si el propietario
+agrega un modelo, el bloqueo se aplica a todas las cuentas observadas.
+Cuando el observador detecta una sesión de un modelo bloqueado, solicita su
 cierre individual. Solo informa el cierre confirmado después de una lectura
 posterior que muestre su desaparición o menos sesiones de ese modelo. Si no
 puede confirmarlo, queda pendiente de revisión; no utiliza “cerrar todas”.
