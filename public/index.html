@@ -1018,6 +1018,7 @@
               <option value="18">18 meses</option>
             </select>
           </label>
+          <label>Dispositivos por WhatsApp<input id="clientMaxSessions" type="number" min="1" max="20" step="1" value="1" required><small>El límite se comparte entre todas las cuentas y bots vinculados.</small></label>
           <div class="notice span-2">Avisos siempre activos: recordatorio 2 días antes y aviso de cobro el día del vencimiento.</div>
           <label class="span-2">Notas<textarea id="clientNotes" rows="3"></textarea></label>
         </div>
@@ -1384,7 +1385,7 @@
           <label>WhatsApp<input id="accessWhatsapp" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="921444991 o @usuario" required><small>Acepta número, @usuario o una identidad ya registrada.</small></label>
           <label>Vence el (opcional)<input id="accessExpiresAt" type="date"></label>
           <label>Límite de códigos por día<input id="accessDailyLimit" type="number" min="0" max="100" step="1" placeholder="0 = sin límite"></label>
-          <label>Sesiones permitidas con el observador<input id="accessMaxSessions" type="number" min="1" max="20" step="1" value="1" required></label>
+          <label>Dispositivos por WhatsApp<input id="accessMaxSessions" type="number" min="1" max="20" step="1" value="1" required><small>El límite se comparte entre todas las cuentas y bots vinculados.</small></label>
           <label class="span-2">Registro de cliente para el vencimiento<select id="accessClientId"><option value="">Detectar coincidencia única</option></select><small>La fecha y las renovaciones se toman de este registro. El cierre se realiza después del último día pagado.</small></label>
           <label class="toggle-row span-2"><input id="accessActive" type="checkbox" checked><span>Acceso activo</span></label>
           <label class="span-2">Nota interna<input id="accessNotes" type="text" maxlength="300" placeholder="Cuenta compartida con 2 personas"></label>

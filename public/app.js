@@ -1297,7 +1297,7 @@ function renderAccessList() {
           <strong>${escapeHtml(entry.name || "Cliente")}</strong>
           <span class="muted">${escapeHtml(whatsappIdentityLabel(entry))}</span>
           <span class="muted">${entry.dailyLimit ? `${escapeHtml(entry.dailyLimit)} códigos/día` : "Sin límite diario"}${entry.expiresAt ? ` · vence ${escapeHtml(entry.expiresAt)}` : ""}</span>
-          <span class="muted">${escapeHtml(entry.maxSessions || 1)} sesión(es) permitida(s) con el observador</span>
+          <span class="muted">${deviceLimitLabel(entry)} en total entre todas las cuentas</span>
           <span class="muted">Vencimiento del observador: ${escapeHtml(entry.observerMembership?.expiryDate || "requiere vincular un registro")} · ${escapeHtml(entry.observerMembership?.source || "")}</span>
           <span class="muted">${escapeHtml(entry.totalSent || 0)} enviados en total${entry.lastSentAt ? ` · último ${escapeHtml(formatDateTime(entry.lastSentAt))}` : ""}</span>
           ${entry.urgentAllowance ? `<span class="muted">⚡ ${escapeHtml(entry.urgentAllowance)} código urgente pendiente</span>` : ""}
@@ -1312,13 +1312,55 @@ function renderAccessList() {
     .join("");
 }
 
+function deviceLimitLabel(record) {
+  const count = Number(record.maxSessions) || 1;
+  return count + (count === 1 ? " dispositivo" : " dispositivos");
+}
+
+function setDeviceLimit(prefix, limit = 1) {
+  const field = $("#" + prefix + "MaxSessions");
+  field.value = limit || 1;
+  field.dataset.edited = "0";
+  field.dataset.revision = String(Number(field.dataset.revision || 0) + 1);
+}
+
+function deviceLimitInput(prefix) {
+  const field = $("#" + prefix + "MaxSessions");
+  // Do not overwrite a shared allowance on a sale, renewal or stale form.
+  return field.dataset.edited === "1" ? {maxSessions: Number(field.value)} : {};
+}
+
+function bindDeviceLimit(prefix) {
+  const field = $("#" + prefix + "MaxSessions");
+  const whatsapp = $("#" + prefix + "Whatsapp");
+  let timer;
+  field.addEventListener("input", () => { field.dataset.edited = "1"; });
+  whatsapp.addEventListener("input", () => {
+    clearTimeout(timer);
+    if (field.dataset.edited === "1") return;
+    setDeviceLimit(prefix);
+    const revision = field.dataset.revision;
+    const identity = whatsapp.value.trim();
+    if (!identity) return;
+    timer = setTimeout(async () => {
+      if (revision !== field.dataset.revision || field.dataset.edited === "1") return;
+      try {
+        const result = await api("/api/clients/device-limit", {method:"POST", body:{whatsapp:identity}});
+        if (revision === field.dataset.revision && field.dataset.edited !== "1") field.value = result.maxSessions;
+      } catch (error) {
+        if (revision === field.dataset.revision) showToast(error.message, true);
+      }
+    }, 300);
+  });
+}
+
 function resetAccessForm() {
   $("#accessId").value = "";
   $("#accessName").value = "";
   $("#accessWhatsapp").value = "";
   $("#accessExpiresAt").value = "";
   $("#accessDailyLimit").value = "";
-  $("#accessMaxSessions").value = 1;
+  setDeviceLimit("access");
   $("#accessClientId").innerHTML = '<option value="">Detectar coincidencia única</option>' + state.clients.filter(c=>!c.archived).map(c=>`<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} · ${escapeHtml(whatsappIdentityLabel(c))} · ${escapeHtml(c.product)} · ${escapeHtml(c.expiryDate)}</option>`).join("");
   $("#accessNotes").value = "";
   $("#accessActive").checked = true;
@@ -1358,7 +1400,7 @@ async function saveAccess(event) {
     whatsapp: $("#accessWhatsapp").value,
     expiresAt: $("#accessExpiresAt").value || null,
     dailyLimit: Number($("#accessDailyLimit").value) || 0,
-    maxSessions: Number($("#accessMaxSessions").value) || 1,
+    ...deviceLimitInput("access"),
     clientId: $("#accessClientId").value,
     active: $("#accessActive").checked,
     notes: $("#accessNotes").value
@@ -1371,7 +1413,7 @@ async function saveAccess(event) {
       { method: id ? "PUT" : "POST", body: payload }
     );
     resetAccessForm();
-    await loadAccess(accountId);
+    await Promise.all([loadAccess(accountId), loadClients()]);
     showToast(id ? "Acceso actualizado." : "Cliente autorizado para pedir el código 2FA.");
   } catch (error) {
     showToast(error.message, true);
@@ -1523,7 +1565,7 @@ function renderClients() {
         </button>
       </td>
       <td><strong>${escapeHtml(client.product)}</strong><span>${escapeHtml(client.price || "Sin precio")}${client.durationDays ? ` · ${escapeHtml(client.durationDays)} días` : ""}</span></td>
-      <td><strong>${escapeHtml(client.accountReference || "Sin registrar")}</strong></td>
+      <td><strong>${escapeHtml(client.accountReference || "Sin registrar")}</strong><span>${deviceLimitLabel(client)} por WhatsApp</span></td>
       <td><strong>${escapeHtml(formatDate(client.expiryDate))}</strong><span>Desde ${escapeHtml(formatDate(client.startDate))}</span></td>
       <td><span class="days-badge ${remaining.tone}">${escapeHtml(remaining.label)}</span><span>${escapeHtml(remaining.detail)}</span></td>
       <td><div class="automation-flags"><span class="mini-flag on">Aviso 2d</span><span class="mini-flag on">Cobro</span></div></td>
@@ -1786,6 +1828,7 @@ function openClientDialog(client = null) {
   $("#clientId").value = client?.id || "";
   $("#clientName").value = client?.name || "";
   $("#clientWhatsapp").value = client?.whatsapp || "";
+  setDeviceLimit("client", client?.maxSessions);
   $("#clientProduct").value = client?.product || "";
   $("#clientAccountReference").value = client?.accountReference || "";
   $("#clientPrice").value = client?.price || "";
@@ -1804,6 +1847,7 @@ async function saveClient(event) {
   const payload = {
     name: $("#clientName").value,
     whatsapp: $("#clientWhatsapp").value,
+    ...deviceLimitInput("client"),
     product: $("#clientProduct").value,
     accountReference: $("#clientAccountReference").value,
     price: $("#clientPrice").value,
@@ -3206,6 +3250,8 @@ function bindEvents() {
     openClientDialog(client);
   });
   $("#clientForm").addEventListener("submit", saveClient);
+  bindDeviceLimit("client");
+  bindDeviceLimit("access");
   $("#renewForm").addEventListener("submit", saveRenewal);
   $$(".dialog-close").forEach((button) => button.addEventListener("click", () => $("#clientDialog").close()));
   $$(".renew-close").forEach((button) => button.addEventListener("click", () => $("#renewDialog").close()));
@@ -3702,7 +3748,7 @@ function bindEvents() {
       $("#accessWhatsapp").value = entry.whatsapp || "";
       $("#accessExpiresAt").value = entry.expiresAt || "";
       $("#accessDailyLimit").value = entry.dailyLimit || "";
-      $("#accessMaxSessions").value = entry.maxSessions || 1;
+      setDeviceLimit("access", entry.maxSessions);
       $("#accessClientId").value = entry.clientId || "";
       $("#accessNotes").value = entry.notes || "";
       $("#accessActive").checked = entry.active !== false;

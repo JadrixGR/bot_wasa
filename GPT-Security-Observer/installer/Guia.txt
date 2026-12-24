@@ -71,9 +71,11 @@ FUNCIONAMIENTO TODO EL DÍA
 - Las alertas del bot configurado salen del +51 918 511 721 al +51 921 444 991.
 
 MIEMBROS Y DISPOSITIVOS
-Cada miembro es el número de WhatsApp autorizado para esa cuenta. Tiene un
-dispositivo por defecto; en el panel del bot, Autenticador > Accesos, puedes
-editar sus sesiones permitidas para autorizar dos o más.
+Cada número de WhatsApp tiene un dispositivo por defecto. En el registro del
+cliente o en Autenticador > Accesos puedes editar «Dispositivos por WhatsApp».
+El límite se comparte entre todas las cuentas observadas, incluso en tiendas
+distintas si el número coincide. Cada sesión ocupa un cupo. Cada tienda
+conserva sus registros, autorizaciones y vencimientos.
 Si el cliente pide el código o tú usas /gpt1 en su chat, el envío se asocia al
 mismo miembro y respeta su límite. La relación entre una sesión visible y el
 envío del código es una coincidencia probable por horario, no una prueba de

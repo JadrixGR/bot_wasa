@@ -58,13 +58,15 @@ Antes de activar el módulo, el servidor conserva una copia inicial de los archi
 
 ## Límite de sesiones por miembro
 
-En el panel del bot, **Autenticador → Accesos → Editar**, configura **Sesiones permitidas con el observador** (1 por defecto, hasta 20). Se aplica a las cuentas del propietario que estén vinculadas por su comando y habilitadas en el observador. Las sesiones anteriores al monitoreo no tienen un solicitante conocido y no se asignan a personas sin evidencia.
+En **Clientes → Nuevo registro** o **Editar** y en **Autenticador → Accesos**, configura **Dispositivos por WhatsApp** (1 por defecto, hasta 20). El mismo número comparte un límite entre todas las cuentas vinculadas y habilitadas, incluso entre tiendas. Dos cupos permiten dos sesiones en una cuenta o una en cada una de dos cuentas. Cada tienda conserva sus propios clientes, permisos y fechas de vencimiento.
+
+Los límites anteriores de un mismo número se consolidan tomando el mayor, sin sumarlos. A partir de entonces se usa el último cambio explícito. Reducir el límite impide nuevas sesiones mientras se ocupen todos los cupos y conserva las sesiones existentes. El recuento se basa en sesiones asociadas, por lo que un mismo equipo con dos sesiones consume dos cupos. Las sesiones anteriores al monitoreo no se asignan a personas sin evidencia.
 
 Una sesión nueva asociada de forma única por horario ocupa el cupo del solicitante probable. Una lectura estable posterior que ya no incluya esa sesión libera el cupo. Mientras se comprueba el último código enviado, se reserva temporalmente un cupo para impedir solicitudes simultáneas. Las coincidencias ambiguas requieren revisión; no se atribuyen automáticamente a una persona.
 
 Al vencer el código se solicita una lectura adicional de esa cuenta, sin esperar la consulta habitual. El observador consulta estas solicitudes cada cinco segundos y vuelve a cargar la lista al llegar la hora de vencimiento exacta del código. Si la nueva lectura confirma que no apareció una sesión compatible, el cupo queda libre para pedir otro código. Una sesión de otra hora no retiene ese cupo. Si la lectura no está disponible o una sesión es ambigua, el bot explica la comprobación pendiente o la revisión necesaria; el cronómetro por sí solo no demuestra que nadie entró.
 
-Si la cuenta está monitorizada pero no hay una lectura fiable de los últimos cinco minutos, el bot pide esperar o contactar al administrador. Esto evita afirmar que todos salieron cuando se perdió la fuente. Desactivar el monitoreo de esa cuenta suspende este control. Cada miembro corresponde a su WhatsApp dentro de la cuenta: los códigos que solicita el cliente y los que el propietario envía mediante el comando del bot usan el mismo registro y el mismo límite. Un envío del propietario crea el acceso si aún no existe, con un dispositivo por defecto, y conserva un límite de dos o más que ya se haya autorizado.
+Si falta una lectura fiable de los últimos cinco minutos de la cuenta solicitada, el acceso queda pendiente. Desactivar el monitoreo de esa cuenta suspende este control. Tanto las solicitudes del cliente como los envíos del propietario por comando respetan el mismo límite. Un nuevo registro del mismo WhatsApp conserva el límite ya configurado.
 
 ## Cierre de accesos sin código
 

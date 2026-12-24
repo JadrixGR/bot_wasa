@@ -5,7 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const express = require("express");
 const { correlateSession } = require("./observer-correlation");
-const { normalizeWhatsAppUsername } = require("./store");
+const { normalizeWhatsAppUsername, deviceLimitKey } = require("./store");
 const { accountDiagnostics } = require("./observer-diagnostics");
 const { prepareAccountHandoff, publicPlan, isTransferredGrant, applyHandoffEvidence } = require("./observer-handoff");
 
@@ -477,7 +477,51 @@ class SecurityObserver {
     } });
     return { ok: true };
   }
-  reserveSession(ownerId, { command, memberId, maxSessions = 1, whatsappPhone: phone, whatsappUsername, requestId }) {
+  deviceUsage(memberIds, quotaKey, context) {
+    const belongs = (id, evidence) => {
+      const key = evidence?.quotaKey || (evidence && deviceLimitKey(evidence));
+      // Prefer a recorded phone over an access id that may have been reassigned.
+      if (quotaKey?.startsWith("phone:") && key?.startsWith("phone:")) return quotaKey === key;
+      return memberIds.has(id) || Boolean(quotaKey && key === quotaKey);
+    };
+    let active = 0;
+    const scopes = new Map();
+    for (const observer of this.data.observers) {
+      if (observer.revoked) continue;
+      for (const account of observer.accounts) {
+        if (!account.enabled || !account.command) continue;
+        const scope = observer.id + ":" + account.id;
+        scopes.set(scope, account);
+        const snapshot = context.snapshots.get(scope);
+        const events = context.events.get(scope);
+        if (!snapshot || !events) continue;
+        for (const session of snapshot.sessions) {
+          if (session.current || session.ambiguous) continue;
+          const matches = (events.get(session.key) || []).some(event => {
+            const id = event.match?.memberId;
+            if (!id || !belongs(id, event.match.candidates?.[0])) return false;
+            return this.correlation(event, account).memberId === id;
+          });
+          if (matches) active++;
+        }
+      }
+    }
+    let pending = 0, review = false;
+    for (const grant of this.data.grants) {
+      if (!grant.emissionId && grant.until <= this.now()) continue;
+      const scope = grant.observerId + ":" + grant.accountId;
+      if (grant.observerId && !scopes.has(scope)) continue;
+      if (!belongs(grant.memberId, grant.quotaKey ? grant : context.emissions.get(grant.emissionId))) continue;
+      // Each reservation must be checked against its own account's snapshots.
+      const kind = grant.emissionId ? this.grantState(grant, context.snapshots.get(scope), context).kind : "sending";
+      if (["associated", "transferred", "unused"].includes(kind)) continue;
+      pending++;
+      if (kind === "review" || kind === "unconfirmed") review = true;
+    }
+    return { active, pending, review };
+  }
+  reserveSession(ownerId, { command, memberId, maxSessions = 1, whatsappPhone: phone, whatsappUsername, requestId,
+      quotaMemberIds = [], quotaKey = deviceLimitKey({whatsappPhone:phone, whatsappUsername}) }) {
     if (ownerId !== "owner") return { allowed: true };
     const initialContext = this.grantContext();
     if (this.data.grants.some(g => g.emissionId && this.grantState(g, initialContext.snapshots.get(`${g.observerId}:${g.accountId}`), initialContext).kind === "unused"))
@@ -490,27 +534,18 @@ class SecurityObserver {
     if (this.getMembership(command,memberId)?.expired) return {allowed:false,message:"El periodo de acceso de tu registro ya venció. Renueva para volver a solicitar el código."};
     const snapshot = this.data.snapshots.find(s => s.observerId === account.observerId && s.accountId === account.id);
     if (!snapshot || this.now() - Date.parse(snapshot.capturedAt) > 300000) return unavailable;
-    const active = snapshot.sessions.filter(s => !s.current && !s.ambiguous).map(s => this.data.events.find(e => e.observerId === account.observerId &&
-      e.accountId === account.id && e.sessionKey === s.key && e.match?.memberId === memberId && this.correlation(e, account).memberId === memberId)).filter(Boolean);
-    const context = this.grantContext();
-    const pending = this.data.grants.filter(g => g.command === command && g.memberId === memberId &&
-      (!g.observerId || g.observerId === account.observerId && g.accountId === account.id) &&
-      (g.emissionId || g.until > this.now()) && (!g.emissionId || !["associated", "transferred"].includes(this.grantState(g, snapshot, context).kind)));
+    const {active,pending,review} = this.deviceUsage(new Set([memberId, ...quotaMemberIds]), quotaKey, this.grantContext());
     const limit = Number.isInteger(maxSessions) && maxSessions >= 1 && maxSessions <= 20 ? maxSessions : 1;
-    if (active.length >= limit) {
-      this.additionalAccessNotice(account, { memberId, whatsappPhone: phone, whatsappUsername, requestId }, active.length, pending.length, limit);
-      return { allowed: false, reason: "session_limit" };
-    }
-    if (active.length + pending.length >= limit) {
-      this.additionalAccessNotice(account, { memberId, whatsappPhone: phone, whatsappUsername, requestId }, active.length, pending.length, limit);
-      const review = pending.some(g => g.emissionId && ["review", "unconfirmed"].includes(this.grantState(g, snapshot, context).kind));
+    if (active + pending >= limit) {
+      this.additionalAccessNotice(account, { memberId, whatsappPhone: phone, whatsappUsername, requestId }, active, pending, limit);
+      if (active >= limit) return { allowed: false, reason: "session_limit" };
       if (review) return { allowed: false, reason: "session_review_required" };
       return { allowed: false, reason: "awaiting_session_read" };
     }
     const grantId = crypto.randomUUID();
     this.change(d => {
       d.grants = d.grants.filter(g => g.emissionId || g.until > this.now());
-      d.grants.push({ id: grantId, command, memberId, observerId: account.observerId, accountId: account.id,
+      d.grants.push({ id: grantId, command, memberId, quotaKey, observerId: account.observerId, accountId: account.id,
         baselineKeys: snapshot.sessions.map(s => s.key), until: this.now() + 180000 });
     });
     return { allowed: true, grantId };

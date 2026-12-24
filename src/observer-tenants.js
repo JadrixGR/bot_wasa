@@ -1,9 +1,11 @@
 "use strict";
 const crypto = require("node:crypto");
+const { deviceLimitKey, whatsappIdentityKeys } = require("./store");
 
 const emailKey = value => String(value || "").trim().toLowerCase();
 const serviceKey = value => /chat\s*gpt/i.test(value || "") ? "chatgpt" : String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const memberKey = (ownerId, memberId) => crypto.createHash("sha256").update(JSON.stringify([ownerId, memberId])).digest("hex");
+const observerMemberId = (ownerId, id) => ownerId === "owner" ? id : memberKey(ownerId, id);
 
 // Translate each bot's local account/member to the observer's owner catalog.
 // Identical command text alone never proves that two bots use the same account.
@@ -13,6 +15,55 @@ class ObserverTenants {
   store(ownerId) {
     const user = this.users().find(user => user.id === ownerId);
     return user ? this.getStore(user) : null;
+  }
+  deviceIndex(ownerId = "owner") {
+    // Build once per list or request. Only aggregate quotas, never share a
+    // tenant's permissions, names, expiry dates or customer rows with another.
+    const stores = this.users().map(user => ({id:user.id, data:this.getStore(user).data}));
+    const aliases = new Map(), groups = new Map();
+    // An alias or a chat id is local until that store links it to a single
+    // phone. Conflicting aliases never join two different numbers.
+    const scoped = (id,key) => key.startsWith("phone:") ? key : id + ":" + key;
+    for (const {id,data} of stores) {
+      for (const row of [...(data.authenticatorAccess || []), ...(data.clients || [])]) {
+        const phone = deviceLimitKey(row);
+        if (!phone?.startsWith("phone:") || !(row.whatsappUsername || row.whatsappChatId)) continue;
+        for (const alias of whatsappIdentityKeys(row)) {
+          if (alias === phone) continue;
+          const key = scoped(id,alias);
+          aliases.set(key, !aliases.has(key) || aliases.get(key) === phone ? phone : null);
+        }
+      }
+    }
+    const group = (id,key) => {
+      const local = scoped(id,key);
+      const canonical = aliases.get(local) || local;
+      if (!groups.has(canonical)) groups.set(canonical, {key:canonical, memberIds:[], limit:1, changedAt:0});
+      return groups.get(canonical);
+    };
+    for (const {id,data} of stores) {
+      for (const entry of data.authenticatorAccess || []) {
+        const key = deviceLimitKey(entry);
+        if (!key) continue;
+        const item = group(id,key);
+        item.memberIds.push(observerMemberId(id,entry.id));
+        // Legacy per-account allowances are alternatives, never additive.
+        if (!item.changedAt && Number.isInteger(entry.maxSessions) && entry.maxSessions <= 20)
+          item.limit = Math.max(item.limit,entry.maxSessions);
+      }
+      for (const [key,setting] of Object.entries(data.memberDeviceLimits || {})) {
+        const item = group(id,key);
+        if (setting?.changedAt > 0 && setting.changedAt >= item.changedAt &&
+            Number.isInteger(setting.limit) && setting.limit >= 1 && setting.limit <= 20) {
+          item.limit = setting.limit;
+          item.changedAt = setting.changedAt;
+        }
+      }
+    }
+    return identity => {
+      const key = deviceLimitKey(identity);
+      return key ? group(ownerId,key) : null;
+    };
   }
   command(ownerId, command) {
     if (ownerId === "owner") return command;
@@ -27,7 +78,17 @@ class ObserverTenants {
   input(ownerId, input) {
     const command = this.command(ownerId, input.command);
     if (!command) return null;
-    return { ...input, command, memberId: ownerId === "owner" ? input.memberId : memberKey(ownerId, input.memberId) };
+    const mapped = { ...input, command, memberId: observerMemberId(ownerId, input.memberId) };
+    if (input.sentAt) return mapped;
+    const entry = this.store(ownerId)?.data.authenticatorAccess?.find(a => a.id === input.memberId);
+    const lookup = this.deviceIndex(ownerId);
+    const quota = input.whatsappPhone ? lookup(input) : lookup(entry) || lookup(input);
+    if (quota) {
+      mapped.quotaKey = quota.key;
+      mapped.quotaMemberIds = quota.memberIds;
+      if (quota.changedAt || quota.memberIds.length) mapped.maxSessions = quota.limit;
+    }
+    return mapped;
   }
   membership(command, memberId) {
     const own = this.store("owner")?.observerMembership(command, memberId);

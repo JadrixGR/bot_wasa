@@ -241,7 +241,11 @@ function noStore(_req, res, next) {
   next();
 }
 
-function clientForPanel(client) {
+function withDeviceLimit(record, lookup = observerTenants.deviceIndex(user.id)) {
+  return { ...record, maxSessions: lookup(record)?.limit || 1 };
+}
+
+function clientForPanel(client, lookup) {
   let daysRemaining = null;
   try {
     daysRemaining = daysBetween(
@@ -251,7 +255,7 @@ function clientForPanel(client) {
   } catch {
     // Una fecha inválida se muestra sin cálculo y puede corregirse desde Editar.
   }
-  return { ...client, daysRemaining };
+  return { ...withDeviceLimit(client, lookup), daysRemaining };
 }
 
 function isStoredMediaPath(filePath) {
@@ -415,9 +419,10 @@ app.delete("/api/authenticator/:id", requireAuth, noStore, (req, res) => {
 });
 
 app.get("/api/authenticator/access", requireAuth, noStore, (req, res) => {
+  const lookup = observerTenants.deviceIndex(user.id);
   res.json({ access: store.listAuthenticatorAccess(req.query.accountId || null).map(entry=>{
     const account=(store.data.authenticatorAccounts || []).find(a=>a.id===entry.accountId);
-    return {...entry, observerMembership:account ? store.observerMembership(account.command,entry.id) : null};
+    return {...withDeviceLimit(entry, lookup), observerMembership:account ? store.observerMembership(account.command,entry.id) : null};
   }) });
 });
 
@@ -437,10 +442,10 @@ app.post(
   asyncRoute(async (req, res) => {
     const identity = await whatsapp.resolveIdentity(req.body);
     res.status(201).json(
-      store.createAuthenticatorAccess(req.params.id, {
+      withDeviceLimit(store.createAuthenticatorAccess(req.params.id, {
         ...req.body,
         ...identity
-      })
+      }))
     );
   })
 );
@@ -454,10 +459,10 @@ app.put(
       ? {}
       : await whatsapp.resolveIdentity(req.body);
     res.json(
-      store.updateAuthenticatorAccess(req.params.accessId, {
+      withDeviceLimit(store.updateAuthenticatorAccess(req.params.accessId, {
         ...req.body,
         ...identity
-      })
+      }))
     );
   })
 );
@@ -683,11 +688,21 @@ app.post(
 );
 
 app.get("/api/clients", requireAuth, (req, res) => {
+  const lookup = observerTenants.deviceIndex(user.id);
   res.json(
     store
       .listClients({ includeArchived: req.query.archived === "1" })
-      .map(clientForPanel)
+      .map(client => clientForPanel(client, lookup))
   );
+});
+
+app.post("/api/clients/device-limit", requireAuth, noStore, (req, res) => {
+  const identity = normalizeWhatsAppIdentity(String(req.body.whatsapp || ""));
+  const lookup = observerTenants.deviceIndex(user.id);
+  const quota = lookup(identity);
+  const known = quota && (store.data.clients.some(row => lookup(row) === quota) ||
+    store.data.authenticatorAccess?.some(row => lookup(row) === quota));
+  res.json({ maxSessions: known ? quota.limit : 1 });
 });
 
 app.get("/api/clients/broadcast/preview", requireAuth, (req, res) => {
@@ -814,10 +829,11 @@ app.get("/api/clients/lookup", requireAuth, (req, res) => {
       error: "Ingresa un número o @usuario de WhatsApp válido para realizar la búsqueda."
     });
   }
+  const lookup = observerTenants.deviceIndex(user.id);
   return res.json({
     phone: identity.whatsappPhone,
     identity: identity.whatsapp,
-    clients: store.findClientsByWhatsApp(identity).map(clientForPanel)
+    clients: store.findClientsByWhatsApp(identity).map(client => clientForPanel(client, lookup))
   });
 });
 
@@ -858,7 +874,7 @@ app.post(
   requireAuth,
   asyncRoute(async (req, res) => {
     const identity = await whatsapp.resolveIdentity(req.body);
-    res.status(201).json(store.createClient({ ...req.body, ...identity }));
+    res.status(201).json(withDeviceLimit(store.createClient({ ...req.body, ...identity })));
   })
 );
 
@@ -869,7 +885,7 @@ app.put(
     const identity = req.body.whatsapp === undefined
       ? {}
       : await whatsapp.resolveIdentity(req.body);
-    res.json(store.updateClient(req.params.id, { ...req.body, ...identity }));
+    res.json(withDeviceLimit(store.updateClient(req.params.id, { ...req.body, ...identity })));
   })
 );
 

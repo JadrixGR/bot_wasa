@@ -612,6 +612,27 @@ function identitiesOverlap(left, right) {
   return [...leftKeys].some((key) => rightKeys.has(key));
 }
 
+// The phone is the primary device budget identity. Never use a display name,
+// an account command or a customer record id as a WhatsApp identifier.
+function deviceLimitKey(value) {
+  const {whatsappPhone, whatsappUsername, whatsappChatId} = normalizeWhatsAppIdentity(value);
+  if (whatsappPhone) return "phone:" + whatsappPhone;
+  if (whatsappChatId) return "chat:" + whatsappChatId;
+  if (whatsappUsername) return "username:" + whatsappUsername.slice(1);
+  return null;
+}
+
+function saveDeviceLimit(data, identity, input) {
+  // Automatic registrations and renewals inherit the existing limit.
+  if (input.maxSessions === undefined) return;
+  const limit = Number(input.maxSessions), key = deviceLimitKey(identity);
+  if (!key || !Number.isInteger(limit) || limit < 1 || limit > 20) {
+    throw new Error("El límite de dispositivos debe ser un número entero entre 1 y 20.");
+  }
+  data.memberDeviceLimits ||= {};
+  data.memberDeviceLimits[key] = { limit, changedAt: Date.now() };
+}
+
 function clientWhatsAppTarget(client) {
   const identity = normalizeWhatsAppIdentity(client);
   return (
@@ -2207,6 +2228,7 @@ class JsonStore {
     if (duplicate) {
       throw new Error("Ese WhatsApp ya está autorizado en esta cuenta 2FA.");
     }
+    saveDeviceLimit(this.data, entry, input);
     this.data.authenticatorAccess.push(entry);
     this.addLog(
       "authenticator",
@@ -2245,6 +2267,8 @@ class JsonStore {
     if (duplicate) {
       throw new Error("Ese WhatsApp ya está autorizado en esta cuenta 2FA.");
     }
+    saveDeviceLimit(this.data, updated, input);
+    if (deviceLimitKey(current) !== deviceLimitKey(updated) && input.maxSessions === undefined) updated.maxSessions = 1;
     this.data.authenticatorAccess[index] = updated;
     this.addLog(
       "authenticator",
@@ -2772,6 +2796,7 @@ class JsonStore {
       lastChargeKey: null,
       ...input
     });
+    saveDeviceLimit(this.data, client, input);
     this.data.clients.push(client);
     if (client.status !== "pendiente") this.recordSale(client);
     this.addLog("client", `Cliente registrado: ${client.name}`, { clientId: client.id });
@@ -2808,6 +2833,7 @@ class JsonStore {
       id,
       updatedAt: new Date().toISOString()
     });
+    saveDeviceLimit(this.data, updated, input);
     this.data.clients[index] = updated;
     if (renewalDate) {
       this.recordSale(updated, { source: "renovacion", date: renewalDate });
@@ -2996,6 +3022,7 @@ module.exports = {
   normalizeWhatsAppUsername,
   normalizeWhatsAppChatId,
   normalizeWhatsAppIdentity,
+  deviceLimitKey,
   whatsappIdentityKeys,
   clientWhatsAppTarget,
   selectClientBroadcastRecipients
